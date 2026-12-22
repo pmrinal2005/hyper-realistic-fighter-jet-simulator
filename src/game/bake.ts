@@ -236,19 +236,23 @@ export function cloudProfile(cover: number, storm: number, thr: Float32Array, am
 
 /** Marches the cloud volume towards the light; returns 8-bit transmittance. */
 export function bakeCloudLight(V: Uint8Array, thr: Float32Array, lx: number, ly: number, lz: number, base: number, top: number, sigma: number): { L: Uint8Array; occ: Uint8Array } {
-  const L = new Uint8Array(LN * LN * CH), o1 = new Uint8Array(LN * LN), occ = new Uint8Array(LN * LN);
+  const L = new Uint8Array(LN * LN * CH), o1 = new Uint8Array(LN * LN); let occ = new Uint8Array(LN * LN);
   const cell = CTILE / CN, dy = (top - base) / CH, st = CN / LN;
   ly = Math.max(0.06, ly);
   const steps = [45, 70, 110, 170, 260, 400, 620, 950], D = new Float32Array(CN * CN * CH);
   for (let c = 0; c < CN * CN; c++) for (let y = 0, i = c * CH; y < CH; y++, i++) {
     const d = (V[i] / 255 - thr[y]) * CGAIN;
     D[i] = d <= 0 ? 0 : d > 1 ? 1 : d;
-    if (d > -0.35) o1[(((c / CN) | 0) >> 1) * LN + ((c % CN) >> 1)] = 1;
+    if (d > -0.35) { const k = (((c / CN) | 0) >> 1) * LN + ((c % CN) >> 1); if (y + 1 > o1[k]) o1[k] = y + 1; }
   }
-  for (let j = 0; j < LN; j++) for (let i = 0; i < LN; i++) {
-    if (!o1[j * LN + i]) continue;
-    for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) occ[((j + y) & 127) * LN + ((i + x) & 127)] = 1;
+  // 1..24: highest cloudy layer + 1, here or next door. 128 + k: k more rings of cells around this one are empty.
+  for (let j = 0; j < LN; j++) for (let i = 0; i < LN; i++) { const v = o1[j * LN + i]; if (v) for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) { const k = ((j + y) & 127) * LN + ((i + x) & 127); if (v > occ[k]) occ[k] = v; } }
+  for (let k = 0; k < 20; k++) {
+    const n = occ.slice(); let left = false;
+    for (let j = 0; j < LN; j++) for (let i = 0; i < LN; i++) if (occ[j * LN + i] === 0) { left = true; let hit = false; for (let y = -1; y <= 1 && !hit; y++) for (let x = -1; x <= 1; x++) if (occ[((j + y) & 127) * LN + ((i + x) & 127)]) { hit = true; break; } if (hit) n[j * LN + i] = 128 + k; }
+    occ = n; if (!left) break;
   }
+  for (let i = 0; i < LN * LN; i++) if (occ[i] === 0) occ[i] = 148;
   const mk = CN - 1, off: number[] = [];
   let t = 0;
   for (const s of steps) { t += s * 0.5; off.push((lx * t) / cell, (ly * t) / dy, (lz * t) / cell, s); t += s * 0.5; }

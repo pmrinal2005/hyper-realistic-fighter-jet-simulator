@@ -236,8 +236,8 @@ export function paintLivery(): ImageData {
   c.width = c.height = 1024;
   const g = c.getContext("2d", { willReadFrequently: true })!;
   const S = 36.571;
-  g.fillStyle = "#7f868c"; g.fillRect(0, 0, 1024, 1024);
-  const greys = ["#666d74", "#8f969b", "#5a6168", "#747b82"];
+  g.fillStyle = "#666c72"; g.fillRect(0, 0, 1024, 1024);
+  const greys = ["#4c5258", "#70777d", "#3f454b", "#5c6369"];
   let sd = 7;
   const R = () => { sd = (sd * 16807) % 2147483647; return sd / 2147483647; };
   // splinter camouflage, continuous over the planform
@@ -246,10 +246,10 @@ export function paintLivery(): ImageData {
     const polys = half
       ? [[[0, 0], [512, 0], [512, 706], [0, 706]]]
       : [[[256, 40], [330, 210], [262, 300], [180, 236]], [[60, 420], [214, 330], [250, 470], [120, 560]], [[300, 300], [470, 470], [390, 560], [286, 420]], [[200, 520], [330, 480], [360, 690], [230, 706]], [[0, 470], [90, 440], [130, 600], [40, 640]], [[420, 380], [512, 520], [512, 640], [440, 600]], [[226, 210], [290, 250], [250, 350], [196, 300]], [[330, 560], [440, 610], [400, 706], [320, 700]], [[90, 610], [200, 560], [210, 706], [110, 700]]];
-    polys.forEach((p, i) => { g.fillStyle = half ? "#848b91" : greys[i % 4]; g.beginPath(); p.forEach((q, k) => (k ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]))); g.closePath(); g.fill(); });
+    polys.forEach((p, i) => { g.fillStyle = half ? "#6b7278" : greys[i % 4]; g.beginPath(); p.forEach((q, k) => (k ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]))); g.closePath(); g.fill(); });
     // lighter edge treatment along leading edges
     const X = (x: number) => (x + 7) * S, Z = (z: number) => (z + 10) * S;
-    g.strokeStyle = "rgba(168,174,178,.75)"; g.lineWidth = 9;
+    g.strokeStyle = "rgba(128,134,139,.7)"; g.lineWidth = 9;
     for (const m of [-1, 1]) {
       g.beginPath(); g.moveTo(X(1.55 * m), Z(-1.65)); g.lineTo(X(6.7 * m), Z(3.12)); g.stroke();
       g.beginPath(); g.moveTo(X(1.5 * m), Z(5.85)); g.lineTo(X(4.3 * m), Z(7.65)); g.stroke();
@@ -265,7 +265,7 @@ export function paintLivery(): ImageData {
     // access hatches
     for (let i = 0; i < 34; i++) { const x = R() * 5 + 0.3, z = R() * 8 - 2, w = 0.12 + R() * 0.3, h = 0.1 + R() * 0.24; if (z < (x - 1.5) * 0.95 - 1.4 || z > 5) continue; for (const m of [-1, 1]) g.strokeRect(X(x * m) - (w * S) / 2, Z(z), w * S, h * S); }
     // walkway stencils and low-visibility marks
-    g.fillStyle = "rgba(48,53,58,.8)";
+    g.fillStyle = "rgba(30,34,38,.85)";
     if (!half) {
       for (const m of [-1, 1]) {
         g.save(); g.translate(X(4.35 * m), Z(2.95)); g.beginPath();
@@ -288,8 +288,8 @@ export function paintLivery(): ImageData {
   for (let f = 0; f < 4; f++) {
     const x0 = 1024 * (0.004 + f * 0.185), w = 5 * S;
     g.save(); g.beginPath(); g.rect(x0 - 3, 720, w + 6, 304); g.clip();
-    g.fillStyle = "#747b81"; g.fillRect(x0 - 3, 720, w + 6, 304);
-    g.fillStyle = "#5d646b"; g.beginPath(); g.moveTo(x0, 1024); g.lineTo(x0 + 70, 860); g.lineTo(x0 + 150, 900); g.lineTo(x0 + 110, 1024); g.fill();
+    g.fillStyle = "#5b6268"; g.fillRect(x0 - 3, 720, w + 6, 304);
+    g.fillStyle = "#454b51"; g.beginPath(); g.moveTo(x0, 1024); g.lineTo(x0 + 70, 860); g.lineTo(x0 + 150, 900); g.lineTo(x0 + 110, 1024); g.fill();
     g.strokeStyle = "rgba(30,34,38,.5)"; g.lineWidth = 1.2;
     for (const h of [0.55, 1.1, 1.7]) { const y = 1019 - h * S * 2.4; g.beginPath(); g.moveTo(x0, y); g.lineTo(x0 + w, y); g.stroke(); }
     g.fillStyle = "rgba(36,40,45,.9)"; g.font = "700 34px sans-serif"; g.textAlign = "center";

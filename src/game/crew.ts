@@ -1,7 +1,7 @@
 // Worker pool plumbing and the parallel world build.
 import { CF, CH } from "./bake";
 import { N } from "./config";
-import type { FrameReply } from "./worker";
+import type { FrameReply, PassReply } from "./worker";
 import { MACRO } from "./worldgen";
 
 export type Reply = Record<string, unknown>;
@@ -12,6 +12,7 @@ export class Hand {
   private n = 0;
   private wait = new Map<number, (v: Reply) => void>();
   onframe: ((m: FrameReply) => void) | null = null;
+  onpass: ((m: PassReply) => void) | null = null;
   ready: Promise<void>;
   private ok: () => void = () => {};
   constructor(onerror?: (why: string) => void) {
@@ -21,6 +22,7 @@ export class Hand {
     this.w.onmessage = (e: MessageEvent) => {
       const m = e.data as Reply;
       if (m.k === "f") this.onframe?.(m as unknown as FrameReply);
+      else if (m.k === "d") this.onpass?.(m as unknown as PassReply);
       else if (m.k === "ready") this.ok();
       else { const f = this.wait.get(m.id as number); this.wait.delete(m.id as number); f?.(m); }
     };

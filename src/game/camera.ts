@@ -26,6 +26,8 @@ function look(fx: number, fy: number, fz: number, ux: number, uy: number, uz: nu
 export class Camera {
   /** View chosen by the player. */
   view: number = VIEW.ORBIT;
+  /** Set when the camera jumps, so the renderer cannot reuse what it has. */
+  cut = true;
   /** Rig in use: follows `view` except while the wreck is being tracked. */
   rig: number = VIEW.ORBIT;
   private from: number = VIEW.ORBIT;
@@ -50,6 +52,7 @@ export class Camera {
   set(view: number): void { this.view = view; }
   /** Drops any lag: used after teleports and respawns. */
   snap(sim: Sim): void {
+    this.cut = true;
     qrot(sim.q, 0, 0, 0, -1, this.cf); this.cu[0] = 0; this.cu[1] = 1; this.cu[2] = 0; this.t = 1; this.rig = this.from = this.view; this.headP = this.headY = 0;
   }
   /** 0..1 weight of the cockpit in the current blend. */
