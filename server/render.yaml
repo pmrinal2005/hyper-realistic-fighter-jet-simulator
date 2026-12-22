@@ -1,0 +1,14 @@
+# One-click relay: Render dashboard > New > Blueprint > pick this repository.
+services:
+  - type: web
+    name: patrol-relay
+    runtime: node
+    plan: free            # use "starter" to avoid cold starts
+    rootDir: .
+    buildCommand: npm install --omit=dev
+    startCommand: node index.js
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
