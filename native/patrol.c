@@ -1,10 +1,10 @@
 // Patrol software renderer core. Plain C, no libc, compiled twice to WebAssembly
 // (SIMD128 and scalar MVP) by native/build.mjs and embedded in src/game/native.gen.ts.
 //
-// The world is marched once per azimuth column into a world-aligned polar
-// buffer, front to back, shaded in linear HDR and tone mapped. Every display
-// frame then resamples the newest finished buffer for the current camera, with
-// a depth-corrected warp, so motion stays smooth while shading runs behind.
+// Workers march the world once per azimuth column into a world-aligned polar
+// buffer, front to back, shaded in linear HDR and tone mapped. The page itself
+// resamples the newest finished buffer for the current camera, corrected for
+// parallax by depth, so motion never waits for shading.
 typedef unsigned char u8; typedef signed char i8; typedef unsigned short u16; typedef unsigned int u32;
 typedef float f4 __attribute__((vector_size(16)));
 typedef int i4 __attribute__((vector_size(16)));
@@ -20,14 +20,18 @@ typedef unsigned char b16 __attribute__((vector_size(16)));
 #define I_EM 14
 #define I_MT 21
 #define I_DET 28
+#define I_BLM 31
+#define I_BN 32
+#define I_BC 33
 #define I_WAVES 34
 #define I_WISP 35
 #define I_MAXC 36
 #define I_LGT 37
+#define I_BX 39
 #define I_TONE 40
 #define I_WTAB 41
-#define I_MW 42
-#define I_MW1 43
+#define I_BY 42
+#define I_BW 43
 #define I_LUT 44
 #define I_RCL 45
 #define I_DIST 46
@@ -82,7 +86,7 @@ typedef unsigned char b16 __attribute__((vector_size(16)));
 #define I_HZE 95
 #define I_GU 96
 #define I_GV 97
-#define I_GLR 98
+#define I_GQ 98
 #define I_OUT 99
 #define I_VOL 100
 #define I_OCC 103
@@ -104,34 +108,40 @@ typedef unsigned char b16 __attribute__((vector_size(16)));
 #define I_GEN 119
 #define I_TMPC 120
 #define I_RAYS 121
-#define F_VS 112
-#define F_US 113
-#define F_HMAX 114
-#define F_AZ0 115
-#define F_C0 116
-#define F_HZI 117
-#define F_HZF 118
-#define F_HZT 119
-#define F_DX 120
-#define F_DY 121
-#define F_DZ 122
-#define F_VB 123
-#define F_VF 132
-#define F_VW 133
-#define F_VH 134
-#define F_GDX 135
-#define F_GDY 136
-#define F_GDZ 137
-#define F_GUS 138
-#define F_GVS 139
-#define F_PXS 140
-#define F_PYS 141
-#define F_MWK 142
-#define F_GEX 143
+#define I_BH 122
+#define I_FLT 123
+#define I_W1 124
+#define I_W2 125
+#define I_WY 126
+#define I_LC 127
+#define F_VS 124
+#define F_US 125
+#define F_HMAX 126
+#define F_AZ0 127
+#define F_C0 128
+#define F_HZI 129
+#define F_HZF 130
+#define F_HZT 131
+#define F_DX 132
+#define F_DY 133
+#define F_DZ 134
+#define F_VB 135
+#define F_VF 144
+#define F_VW 145
+#define F_VH 146
+#define F_GDX 147
+#define F_GDY 148
+#define F_GDZ 149
+#define F_GUS 150
+#define F_GVS 151
+#define F_PXS 152
+#define F_PYS 153
+#define F_MWK 154
+#define F_GEX 155
 
 // frame parameter block (src/game/env.ts)
-enum { LD = 15, LC = 18, AM = 21, AG = 24, CC = 27, FR = 30, FM = 33, FG = 36, EX = 39, TM = 40, NI = 41, WE = 42, WI = 43, CB = 44, CTP = 45, CV = 46, CD = 47, WX = 48, WZ = 49, CI = 50, FL = 52, FP = 53, DP = 57, FARD = 63, NL = 64, LI = 65, EM = 94, OC = 104 };
-typedef struct { int I[128]; float F[160]; double D[8]; } Ctx;
+enum { LD = 15, LC = 18, AM = 21, AG = 24, CC = 27, FR = 30, FM = 33, FG = 36, EX = 39, TM = 40, NI = 41, WE = 42, WI = 43, CB = 44, CTP = 45, CV = 46, CD = 47, WX = 48, WZ = 49, CI = 50, FL = 52, FP = 53, DP = 57, FARD = 63, NL = 64, LI = 65, EM = 94, OC = 104, SAT = 108, AU = 109, AUT = 110, LVG = 111 };
+typedef struct { int I[128]; float F[192]; double D[8]; } Ctx;
 #define PTR(T, i) ((T*)c->I[i])
 #define V3(o) ((f4){ p[o], p[(o) + 1], p[(o) + 2], 0 })
 
@@ -197,6 +207,8 @@ IN float atan22(float y, float x) {
   if (x < 0) r = 3.14159265f - r;
   return y < 0 ? -r : r;
 }
+/** Sine for 0 .. 8 rad, 1e-4. */
+IN float sinf1(float x) { while (x > 3.14159265f) x -= 6.28318531f; const float y = x * (1.27323954f - 0.405284735f * absf(x)); return 0.225f * (y * absf(y) - y) + y; }
 IN float wrapPi(float a) { return a > 3.14159265f ? a - 6.28318531f : a < -3.14159265f ? a + 6.28318531f : a; }
 
 #define TI4(x, y, sh) ((((y) & -4) << (sh)) | (((y) & 3) << 2) | (((x) & -4) << 2) | ((x) & 3))
@@ -234,9 +246,17 @@ IN float relief(const u8* T, u32 u, u32 v, int l) {
   return (p * (256 - b) + q * b) * (1 / 65536.f) - 128.f;
 }
 
-IN int tone(const u8* T, f4 v) {
+/** Display value through the filmic curve in 8.8 fixed point; `dz` 0..255 dithers the last bit away. */
+IN int tone(const u16* T, f4 v, int dz) {
   i4 b = ((i4)min4(max4(v, sp(0.000244141f)), sp(15.99f)) >> 15) - (115 << 8);
-  return T[b[0]] | (T[b[1]] << 8) | (T[b[2]] << 16);
+  return ((T[b[0]] + dz) >> 8) | ((T[b[1]] + dz) & 0xff00) | (((T[b[2]] + dz) & 0xff00) << 8);
+}
+static const u8 DZT[64] = { 0, 128, 32, 160, 8, 136, 40, 168, 192, 64, 224, 96, 200, 72, 232, 104, 48, 176, 16, 144, 56, 184, 24, 152, 240, 112, 208, 80, 248, 120, 216, 88, 12, 140, 44, 172, 4, 132, 36, 164, 204, 76, 236, 108, 196, 68, 228, 100, 60, 188, 28, 156, 52, 180, 20, 148, 252, 124, 220, 92, 244, 116, 212, 84 };
+IN f4 grade(f4 v, float k) { const float l = v[0] * 0.24f + v[1] * 0.64f + v[2] * 0.12f; const f4 r = sp(l) + (v - sp(l)) * sp(k); return max4(r, sp(0)); }
+/** Bilinear lookup in a 256 x 256 four-float world map. */
+IN f4 map256(const f4* M4, float x, float z) {
+  const float u = x * (1 / 192.f) + 1023.5f, v = z * (1 / 192.f) + 1023.5f; const int i = (int)u, j = (int)v, y0 = (j & 255) << 8, y1 = ((j + 1) & 255) << 8, x0 = i & 255, x1 = (i + 1) & 255; const f4 fu = sp(u - i), a = M4[y0 | x0] + (M4[y0 | x1] - M4[y0 | x0]) * fu, b = M4[y1 | x0] + (M4[y1 | x1] - M4[y1 | x0]) * fu;
+  return a + (b - a) * sp(v - j);
 }
 IN float wisp2(const i8* T, float x, float y) {
   int m = (int)x, n = (int)y; float a = x - m, b = y - n; int u0 = (n & 255) << 8, u1 = ((n + 1) & 255) << 8, x0 = m & 255, x1 = (m + 1) & 255;
@@ -302,14 +322,14 @@ static int march(Ctx* c, float sA, float cA, int r0, int r1) {
 }
 
 // ── land shading; returns how many rows are at least partly water ──
-static int land(Ctx* c, float sA, float cA, int r0, int rT, f4 haze) {
+static int land(Ctx* c, float sA, float cA, int r0, int rT, f4 haze, int* mirrors) {
   const float *p = c->F, *dep = PTR(float, I_DEP), *slope = PTR(float, I_SLOPE), *secr = PTR(float, I_SECR); const u8* flag = PTR(u8, I_FLAG);
   f4 *col = PTR(f4, I_COL), *SK = PTR(f4, I_SK), *fog = PTR(f4, I_FOG); const u8 *dR = PTR(u8, I_DET), *dC = PTR(u8, I_DET + 1), *dS = PTR(u8, I_DET + 2);
-  float *wF = PTR(float, I_WF), *wS = PTR(float, I_WS), *wH = PTR(float, I_WH), *wW = PTR(float, I_WW); int* wI = PTR(int, I_WI);
-  const float CX = p[0], CY = p[1], CZ = p[2], iT = 1 / TEXEL, wet = p[WE], wk = 1 - 0.3f * wet, night = p[NI], iUS = 1 / p[F_US], iCS = 1.f / c->I[I_CS]; const double cu = c->D[0], cv = c->D[1];
+  float *wF = PTR(float, I_WF), *wS = PTR(float, I_WS), *wH = PTR(float, I_WH), *wW = PTR(float, I_WW), *wY = PTR(float, I_WY); int* wI = PTR(int, I_WI);
+  const float CX = p[0], CY = p[1], CZ = p[2], iT = 1 / TEXEL, wet = p[WE], wk = 1 - 0.3f * wet, night = p[NI], iUS = 1 / p[F_US], iCS = 1.f / c->I[I_CS], Lx = p[LD], Ly = p[LD + 1], Lz = p[LD + 2]; const double cu = c->D[0], cv = c->D[1];
   const f4 sun = V3(LC) * sp(wk), amb = V3(AM) * sp(wk);
   const float emK = night > 0.03f ? night * 2.8f : 0, lavaK = (0.5f + night) * 3.2f, f0 = p[FARD] * 0.72f, f1 = 1 / (p[FARD] * 0.27f); const int emOn = p[EM] > 0, rl0 = c->I[I_RL0], lit = p[NL] > 0;
-  int lvl = -1, sh = 11, mk = 2047, nW = 0; const u16* hL = 0; const int* aL = 0; const u8 *eL = 0, *mL = 0; float isc = 1, nextD = 0, lastY = -1e9f, jit = 0; f4 fg4 = sp(0), L4 = sp(0), K4 = amb;
+  int lvl = -1, sh = 11, mk = 2047, nW = 0, mir = 0; const u16* hL = 0; const int* aL = 0; const u8 *eL = 0, *mL = 0; float isc = 1, nextD = 0, lastY = -1e9f, jit = 0; f4 fg4 = sp(0), L4 = sp(0), K4 = amb;
   for (int r = r0; r < rT; r++) {
     const float d = dep[r]; const int fg = flag[r], lv = (fg >> 1) & 7;
     if (lv != lvl) { lvl = lv; hL = PTR(u16, I_HM + lvl); aL = PTR(int, I_AL + lvl); eL = PTR(u8, I_EM + lvl); mL = PTR(u8, I_MT + lvl); sh = LOGN - lvl; mk = (1 << sh) - 1; isc = 1.f / (1 << lvl); }
@@ -328,27 +348,34 @@ static int land(Ctx* c, float sA, float cA, int r0, int rT, f4 haze) {
     if (absf(y - lastY) > 35) { lastY = y; const float bh = clampf(y * (1 / 300.f), 0, 12.99f); const int bi = (int)bh; fg4 = fog[bi] + (fog[bi + 1] - fog[bi]) * sp(bh - bi); }
     // material is read a little off to the side, by the last relief value, so forest edges come out ragged instead of square
     const f4 a = texA(aL, sh, mk, au, av); const int off = (int)(jit * 2600.f), mi = TU8(((au + off) >> 19) & mk, ((av - off) >> 19) & mk, sh), mt = mL[mi]; const float D = d * secr[r];
-    float dl = 1;
-    if (D < 24000) {
+    float dl = 1; const float still = mt > 215 ? minf(1, (mt - 215) * (1 / 34.f)) : 0;
+    if (still > 0) jit = 0;
+    else if (D < 24000) {
       // relief octaves at 19, 4.8, 1.2 and 0.3 m
       const int q = (int)(y * 76546.f), dr = fg >> 4, foot = log2i(maxf(d * iUS, minf(dd, d * 0.05f) * 0.5f) * iT * 7.2f); const u32 ru = tu * 5 + (dr == 0 ? q : dr == 1 ? -q : 0), rv = tv * 5 + (dr == 2 ? q : dr == 3 ? -q : 0); const u8 *P1 = mt < 58 ? dS : dR, *P2 = mt < 58 ? dS : mt < 165 ? dR : dC;
-      if (D < 9000) { jit = relief(P1, ru, rv, foot); dl += jit * (1 - D * 1.1111e-4f) * 0.0098f; } else jit = 0;
-      if (D < 3600) dl += relief(P2, ru << 2, rv << 2, foot + 2) * (1 - D * 0.000277f) * 0.0104f;
-      else if (D > 5000) dl += relief(P1, ru >> 2, rv >> 2, foot - 2) * (D < 9000 ? (D - 5000) * 2.5e-4f : (24000 - D) * 6.66e-5f) * 0.0085f;
-      if (D < 700) dl += relief(P2, ru * 15, rv * 15, foot + 4) * (1 - D * 0.001428f) * 0.008f;
+      if (D < 9000) { jit = relief(P1, ru, rv, foot); dl += jit * (1 - D * 1.1111e-4f) * 0.0104f; } else jit = 0;
+      if (D < 3600) dl += relief(P2, ru << 2, rv << 2, foot + 2) * (1 - D * 0.000277f) * 0.011f;
+      else if (D > 5000) dl += relief(P1, ru >> 2, rv >> 2, foot - 2) * (D < 9000 ? (D - 5000) * 2.5e-4f : (24000 - D) * 6.66e-5f) * 0.0088f;
+      if (D < 700) dl += relief(P2, ru * 15, rv * 15, foot + 4) * (1 - D * 0.001428f) * 0.0085f;
       if (dl < 0.1f) dl = 0.1f;
     }
-    f4 C = a * a * sp(1 / 65025.f) * (L4 * sp(a[3] * (1 / SUNK) * dl) + K4 * sp(0.42f + 0.58f * dl));
+    f4 C = a * a * sp(1 / 65025.f) * (L4 * sp(a[3] * (1 / SUNK) * dl) + K4 * sp(0.4f + 0.6f * dl));
     if (emOn) {
       const float e = eL[mi] * 0.00392157f;
-      if (e > 0) C += mt > 80 ? (f4){ e, e * e * 0.42f, e * e * e * 0.1f, 0 } * sp(lavaK) : (f4){ e, e * 0.62f, e * 0.27f, 0 } * sp(emK);
+      if (e > 0) C += mt > 80 && !(still > 0) ? (f4){ e * 1.15f, e * e * 0.42f, e * e * e * 0.1f, 0 } * sp(lavaK) : (f4){ e, e * 0.62f, e * 0.27f, 0 } * sp(emK);
     }
-    const f4 T = expn(fg4 * sp(d));
+    const f4 T = expn(fg4 * sp(d)); const float s = slope[r], ic = 1 / secr[r];
+    if (still > 0) {
+      // a tarn or a film of brine over salt: a Fresnel mirror at its own altitude, with a tight sun track
+      const float vx = sA * ic, vy = s * ic, vz = -cA * ic, x = 1 + vy, x2 = x * x, Fr = still * minf(0.97f, 0.024f + 0.94f * x2 * x2 * x + a[1] * a[1] * 5.6e-6f), hx = Lx - vx, hy = Ly - vy, hz = Lz - vz, ih = 1 / hy, ex = hx * ih, ez = hz * ih, qe = (ex * ex + ez * ez) * 330.f;
+      C *= sp(1 - Fr); wF[r] = Fr * T[1]; wS[r] = maxf(0.003f, -s); wY[r] = y; mir = 1;
+      if (qe < 8 && hy > 0) { const float hq = hx * hx + hy * hy + hz * hz, hv = 1 - (Lx * hx + Ly * hy + Lz * hz) / sqrf(hq), h2 = hv * hv; C += L4 * sp(still * minf(16, (0.022f + 0.98f * h2 * h2 * hv) * exp1(qe) * 82.f / maxf(0.09f, -vy))); }
+    } else if (wet > 0.05f) { const float x = 1 + s * ic, x2 = x * x; wF[r] = wet * 0.36f * (0.05f + x2 * x2 * x) * T[1]; wS[r] = maxf(0.01f, -s); wY[r] = 0; }
     C = C * T + haze * (sp(1) - T);
-    if (d > f0) { float t = minf(1, (d - f0) * f1); t = t * t * (3 - 2 * t); const float o = r * iCS; const int i = (int)o; const f4 s = SK[i - rl0] + (SK[i - rl0 + 1] - SK[i - rl0]) * sp(o - i); C += (s - C) * sp(t); }
+    if (d > f0) { float t = minf(1, (d - f0) * f1); t = t * t * (3 - 2 * t); const float o = r * iCS; const int i = (int)o; const f4 q = SK[i - rl0] + (SK[i - rl0 + 1] - SK[i - rl0]) * sp(o - i); C += (q - C) * sp(t); wF[r] *= 1 - t; }
     col[r] = C;
-    if (wet > 0.05f) { const float s = slope[r], x = 1 + s / secr[r], x2 = x * x; wF[r] = wet * 0.36f * (0.05f + x2 * x2 * x) * T[1]; wS[r] = maxf(0.01f, -s); }
   }
+  *mirrors = mir;
   return nW;
 }
 
@@ -356,41 +383,48 @@ IN int wave(const int* W, float x, float y) {
   const int m = (int)x, n = (int)y, a = (int)((x - m) * 256), b = (int)((y - n) * 256), o = (n & 255) << 8, w = ((n + 1) & 255) << 8, g = m & 255, h = (m + 1) & 255;
   return (((W[o | g] * (256 - a) + W[o | h] * a) >> 8 & M) * (256 - b) + ((W[w | g] * (256 - a) + W[w | h] * a) >> 8 & M) * b) >> 8;
 }
-/** Beer-Lambert water with wave slopes, Fresnel, foam and sun glitter, blended over the shore by coverage. */
+/** Beer-Lambert water with wave slopes, Fresnel, foam and sun glitter, blended over the shore by coverage. Its optics come from the biome table, baked into two small world maps. */
 static void water(Ctx* c, float sA, float cA, int nW, f4 haze) {
   const float *p = c->F, *dep = PTR(float, I_DEP), *slope = PTR(float, I_SLOPE), *cosr = PTR(float, I_COSR); const u8* flag = PTR(u8, I_FLAG); const int *W = PTR(int, I_WAVES), *wI = PTR(int, I_WI);
-  f4 *col = PTR(f4, I_COL), *SK = PTR(f4, I_SK); const float *wH = PTR(float, I_WH), *wW = PTR(float, I_WW); float *wF = PTR(float, I_WF), *wS = PTR(float, I_WS);
-  const float CX = p[0], CY = p[1], CZ = p[2], iT = 1 / TEXEL, Lx = p[LD], Ly = p[LD + 1], Lz = p[LD + 2], up = maxf(0.05f, Ly), wind = p[WI], tm = p[TM], f0 = p[FARD] * 0.72f, f1 = 1 / (p[FARD] * 0.27f), iCS = 1.f / c->I[I_CS]; const double cu = c->D[0], cv = c->D[1];
-  const f4 sun = V3(LC), amb = V3(AM), deep = V3(DP), fog = PTR(f4, I_FOG)[0]; const int rl0 = c->I[I_RL0], lit = p[NL] > 0; f4 L4 = sp(0), K4 = amb; float nextD = 0; (void)CY;
+  f4 *col = PTR(f4, I_COL), *SK = PTR(f4, I_SK); const float *wH = PTR(float, I_WH), *wW = PTR(float, I_WW); float *wF = PTR(float, I_WF), *wS = PTR(float, I_WS), *wY = PTR(float, I_WY);
+  const float CX = p[0], CZ = p[2], iT = 1 / TEXEL, Lx = p[LD], Ly = p[LD + 1], Lz = p[LD + 2], up = maxf(0.05f, Ly), wind = p[WI], tm = p[TM], f0 = p[FARD] * 0.72f, f1 = 1 / (p[FARD] * 0.27f), iCS = 1.f / c->I[I_CS], night = p[NI]; const double cu = c->D[0], cv = c->D[1];
+  const f4 sun = V3(LC), amb = V3(AM), fog = PTR(f4, I_FOG)[0], *W1 = PTR(f4, I_W1), *W2 = PTR(f4, I_W2); const int rl0 = c->I[I_RL0], lit = p[NL] > 0; f4 L4 = sp(0), K4 = amb, deep = sp(0), ab = sp(0); float nextD = 0, calm = 0, bio = 0;
   for (int i = 0; i < nW; i++) {
     const int r = wI[i], lvl = (flag[r] >> 1) & 7, sh = LOGN - lvl, mk = (1 << sh) - 1; const float d = dep[r], dp = wH[i], wx = CX + sA * d, wz = CZ - cA * d;
-    if (d > nextD) { nextD = d * 1.04f + 12; L4 = sun * sp(shadow(c, wx, 0, wz)); if (lit) { K4 = glow(p, wx, 0, wz, amb); if (nextD > d + 50) nextD = d + 50; } }
+    if (d > nextD) {
+      nextD = d * 1.04f + 12; L4 = sun * sp(shadow(c, wx, 0, wz)); if (lit) { K4 = glow(p, wx, 0, wz, amb); if (nextD > d + 50) nextD = d + 50; }
+      const f4 o1 = map256(W1, wx, wz), o2 = map256(W2, wx, wz); deep = o1; deep[3] = 0; ab = (f4){ 0.3f, 0.052f, 0.034f, 0 } * sp(o1[3]); calm = o2[0]; bio = o2[1] * night;
+    }
     const float dT = d * iT; const u32 au = atLevel(fix(cu + sA * dT), lvl), av = atLevel(fix(cv - cA * dT), lvl);
     const f4 a = texA(PTR(int, I_AL + lvl), sh, mk, au, av); const int mt = PTR(u8, I_MT + lvl)[TU8((au >> 19) & mk, (av >> 19) & mk, sh)];
     f4 C = a * a * sp(1 / 65025.f);
     const float c1 = cosr[r], vx = sA * c1, vy = slope[r] * c1, vz = -cA * c1, a1 = 1 / (1 + d * d * 4e-6f), a2 = 1 / (1 + d * d * 2.8e-8f);
     const int n1 = wave(W, wx * 0.62f + tm * 2.3f + 65536, wz * 0.62f + tm * 1.2f + 65536), n2 = wave(W, wx * 0.083f - tm * 0.62f + 65536, wz * 0.083f + tm * 0.5f + 65536);
-    const float ice = mt > 90 ? minf(1, (mt - 90) * (1 / 90.f)) : 0, wa = (1 - ice * 0.96f) * (0.4f + wind * 0.75f) * 0.0014f;
+    const float ice = mt > 90 ? minf(1, (mt - 90) * (1 / 90.f)) : 0, wa = (1 - ice * 0.96f) * (1 - calm * 0.82f) * (0.4f + wind * 0.75f) * 0.0014f;
     float nx = (((n1 >> 16) & 255) - 128) * wa * a1 + (((n2 >> 16) & 255) - 128) * wa * 0.8f * a2, nz = ((n1 & 255) - 128) * wa * a1 + ((n2 & 255) - 128) * wa * 0.8f * a2;
     if (d < 900) { const int n3 = wave(W, wx * 2.7f - tm * 3 + 262144, wz * 2.7f + tm * 4 + 262144); const float k = wa * 0.55f * (1 - d * (1 / 900.f)); nx += (((n3 >> 16) & 255) - 128) * k; nz += ((n3 & 255) - 128) * k; }
     const float ci = maxf(0.012f, -(vy + vx * nx + vz * nz)), x = 1 - ci, x2 = x * x, F = (0.02f + 0.86f * x2 * x2 * x) * (1 - ice * 0.55f);
-    const f4 A = expn((f4){ 0.3f, 0.052f, 0.034f, 0 } * sp(dp));
+    // light crosses the water twice; the slanted view path is bent towards the vertical
+    const f4 A = expn(ab * sp(dp * (1 + 0.35f * (1 - ci))));
     C = (C * A + deep * (sp(1) - A)) * sp(1 - ice) + C * sp(ice);
     float foam = 0;
-    if (dp < 3.2f && ice < 0.5f) { const float e = 1 - dp / 3.2f, ph = dp * 0.8276f - tm * 0.2069f + (nx + nz) * 6.4f, w = ph - (int)(ph < 0 ? ph - 1 : ph), t = w < 0.5f ? w * 4 - 1 : 3 - w * 4; foam = e * e * (0.55f + 0.45f * t * (1.5f - 0.5f * t * t)); }
-    const float cap = ((nx + nz) / wa) * 0.0078f - (1.32f - wind * 0.62f);
+    if (dp < 3.2f && ice < 0.5f) { const float e = 1 - dp / 3.2f, ph = dp * 0.8276f - tm * 0.2069f + (nx + nz) * 6.4f, w = ph - (int)(ph < 0 ? ph - 1 : ph), t = w < 0.5f ? w * 4 - 1 : 3 - w * 4; foam = e * e * (0.55f + 0.45f * t * (1.5f - 0.5f * t * t)) * (1 - 0.7f * calm); }
+    const float crest = ((nx + nz) / wa) * 0.0078f, cap = crest - (1.32f - wind * 0.62f) - calm * 0.5f;
     if (cap > 0 && ice < 0.5f) foam += cap * 1.6f * wind;
     if (foam > 0) C += ((f4){ 0.78f, 0.8f, 0.8f, 0 } - C) * sp(minf(foam, 0.85f));
     C = C * (L4 * sp(up) + K4) * sp(1 - F);
+    if (bio > 0.01f) { // living light: surf lines, wave crests and shallows
+      const float v = maxf(0, crest * 1.5f - 0.35f), g = bio * (minf(foam, 1) * 1.5f + v * v * 0.5f * a2 + 0.2f / (1 + dp * 0.22f)); C += (f4){ 0.02f, 0.62f, 0.78f, 0 } * sp(g);
+    }
     // Cox-Munk style sun and moon glitter
-    const float hx = Lx - vx, hy = Ly - vy, hz = Lz - vz, ih = 1 / hy, ex = hx * ih - nx, ez = hz * ih - nz, s2 = 0.0042f + 0.02f * wind * (1.25f - a2 * 0.5f - a1 * 0.5f) + ice * 0.004f, qe = (ex * ex + ez * ez) / s2;
+    const float hx = Lx - vx, hy = Ly - vy, hz = Lz - vz, ih = 1 / hy, ex = hx * ih - nx, ez = hz * ih - nz, s2 = (0.0042f + 0.02f * wind * (1.25f - a2 * 0.5f - a1 * 0.5f)) * (1 - 0.6f * calm) + ice * 0.004f, qe = (ex * ex + ez * ez) / s2;
     if (qe < 8 && hy > 0) { const float hq = hx * hx + hy * hy + hz * hz, hn = (hy * hy) / hq, hv = 1 - (Lx * hx + Ly * hy + Lz * hz) / sqrf(hq), h2 = hv * hv; C += L4 * sp(minf(26, ((0.022f + 0.98f * h2 * h2 * hv) * exp1(qe)) / (s2 * 4 * maxf(0.09f, -vy) * hn * hn))); }
     const f4 T = expn(fog * sp(d)); float ff = 0;
     C = C * T + haze * (sp(1) - T);
     if (d > f0) { ff = minf(1, (d - f0) * f1); ff = ff * ff * (3 - 2 * ff); const float o = r * iCS; const int q = (int)o; const f4 s = SK[q - rl0] + (SK[q - rl0 + 1] - SK[q - rl0]) * sp(o - q); C += (s - C) * sp(ff); }
     const float w = wW[i];
     col[r] = w < 0.996f ? col[r] + (C - col[r]) * sp(w) : C;
-    wF[r] = F * T[1] * (1 - ff) * w;
+    wF[r] = F * T[1] * (1 - ff) * w; wY[r] = 0;
     const float ry = vy + 2 * ci, rh = c1 + 2 * ci * (nx * sA - nz * cA);
     wS[r] = ry / maxf(0.05f, rh);
   }
@@ -398,19 +432,19 @@ static void water(Ctx* c, float sA, float cA, int nW, f4 haze) {
 
 /** Mirror lookups in the finished column, falling back to sky and to clouds seen from the surface. */
 static void reflect(Ctx* c, int r0, int rT, float turn, int ai, float da) {
-  const float *p = c->F, *wF = PTR(float, I_WF), *wS = PTR(float, I_WS), *dep = PTR(float, I_DEP), *RE = PTR(float, I_RE); f4* col = PTR(f4, I_COL); const f4 *LUT = PTR(f4, I_LUT), *RCL = PTR(f4, I_RCL);
-  const float vS = p[F_VS], CY = p[1], a0 = turn * 128; const int j0 = (int)a0; const f4 ex = sp(p[EX] * p[FG]), fj = sp(a0 - j0), d4 = sp(da), *A = RCL + (j0 & 127) * RN, *B = RCL + ((j0 + 1) & 127) * RN; f4 refl[33];
+  const float *p = c->F, *wF = PTR(float, I_WF), *wS = PTR(float, I_WS), *wY = PTR(float, I_WY), *dep = PTR(float, I_DEP), *RE = PTR(float, I_RE); f4* col = PTR(f4, I_COL); const f4 *LUT = PTR(f4, I_LUT), *RCL = PTR(f4, I_RCL);
+  const float vS = p[F_VS], CY = p[1], a0 = turn * 128; const int j0 = (int)a0; const f4 ex = V3(FG) * sp(p[EX]), fj = sp(a0 - j0), d4 = sp(da), *A = RCL + (j0 & 127) * RN, *B = RCL + ((j0 + 1) & 127) * RN; f4 refl[33];
   for (int i = 0; i < 32; i++) {
     const float e = RE[i]; const int ie = mini(SE - 2, (int)e); const f4 fe = sp(e - ie), *L = LUT + ie * SA + ai, s = L[0] + (L[1] - L[0]) * d4, t = L[SA] + (L[SA + 1] - L[SA]) * d4;
     const float u = i * (1 / 31.f) * (RN - 1); const int k = mini(RN - 2, (int)u); const f4 f = sp(u - k), a = A[k] + (A[k + 1] - A[k]) * f, b = B[k] + (B[k + 1] - B[k]) * f, q = a + (b - a) * fj;
-    refl[i] = (s + (t - s) * fe) * ex * sp(q[3]) + q;
+    refl[i] = grade((s + (t - s) * fe) * ex, p[SAT]) * sp(q[3]) + q;
   }
   refl[32] = refl[31];
   for (int q = r0; q < rT; q++) {
     const float F = wF[q]; if (F < 0.004f) continue;
     const float s = maxf(0.0008f, wS[q]), v = s > 1 ? 2 - 1 / s : s; const int m = (int)((v + 2) * vS);
     if (m < rT) {
-      const float s2 = s - (2 * CY) / dep[m]; const int m2 = s2 > -0.9f ? (int)((s2 + 2) * vS) : -1;
+      const float s2 = s - (2 * (CY - wY[q])) / dep[m]; const int m2 = s2 > -0.9f ? (int)((s2 + 2) * vS) : -1;
       if (m2 > q && m2 < rT) { col[q] += col[dep[m2] > dep[q] ? m2 : m] * sp(F); continue; }
     }
     const float t = sqrf(v * 0.5f) * 31; const int i = mini(31, (int)t);
@@ -418,35 +452,50 @@ static void reflect(Ctx* c, int r0, int rT, float turn, int ai, float da) {
   }
 }
 
-/** Sky, eroded cloud, tone map and ridge anti-aliasing for one column. */
-static void compose(Ctx* c, float sA, float cA, int r0, int r1, int rT, int* pol) {
-  const float *p = c->F, *dep = PTR(float, I_DEP), *slope = PTR(float, I_SLOPE), *CZ = PTR(float, I_CZ); const f4 *col = PTR(f4, I_COL), *CT = PTR(f4, I_CT), *SK = PTR(f4, I_SK); const u8* T8 = PTR(u8, I_TONE); const i8* WT = PTR(i8, I_WISP);
-  const int CS = c->I[I_CS], rl0 = c->I[I_RL0]; const float iCS = 1.f / CS, cX = p[0] + p[WX] + CTILE * 4, cZ = p[2] + p[WZ] + CTILE * 4, CY = p[1];
+#define NBY 160
+/** Sky, eroded cloud, bloom, tone map and ridge anti-aliasing for one column. */
+static void compose(Ctx* c, float sA, float cA, int r0, int r1, int rT, int* pol, int n) {
+  const float *p = c->F, *dep = PTR(float, I_DEP), *slope = PTR(float, I_SLOPE), *CZ = PTR(float, I_CZ); const f4 *col = PTR(f4, I_COL), *CT = PTR(f4, I_CT), *SK = PTR(f4, I_SK); const u16* T8 = PTR(u16, I_TONE); const i8* WT = PTR(i8, I_WISP);
+  const int CS = c->I[I_CS], rl0 = c->I[I_RL0], NR = c->I[I_NR]; const float iCS = 1.f / CS, cX = p[0] + p[WX] + CTILE * 4, cZ = p[2] + p[WZ] + CTILE * 4, CY = p[1]; const u8* DZ = DZT + ((n & 7) << 3); const float turn = PTR(float, I_COLA)[n * 4 + 3] * 256;
+  // last pass's bloom and light shafts, on a grid fixed to world directions
+  f4 BL[NR + 1]; const f4* BM = PTR(f4, I_BLM);
+  if (BM) {
+    const int bw = c->I[I_BW], bh = c->I[I_BH]; float gx = turn - c->I[I_BX]; if (gx < -1) gx += 256; else if (gx > 255) gx -= 256; gx = clampf(gx - 0.5f, 0, bw - 1.01f); const int ix = (int)gx; const f4 fx = sp(gx - ix), *A = BM + ix * bh, *B = A + bh; const float k = CS * (NBY / 4) / p[F_VS], y0 = rl0 * k - c->I[I_BY] - 0.5f;
+    for (int i = maxi(0, r0 / CS - rl0), e = mini(NR, r1 / CS + 2 - rl0); i <= e; i++) { const float y = clampf(y0 + i * k, 0, bh - 1.01f); const int j = (int)y; const f4 u = A[j] + (B[j] - A[j]) * fx, v = A[j + 1] + (B[j + 1] - A[j + 1]) * fx; BL[i] = u + (v - u) * sp(y - j); }
+  } else for (int i = 0; i <= NR; i++) BL[i] = sp(0);
+  float er = 0, lastI = 0; int lastq = -9;
+  f4* BN = n & 3 ? 0 : PTR(f4, I_BN); float* BC = PTR(float, I_BC); const int bo = ((int)turn & 255) * NBY; const float kb = (NBY / 4) / p[F_VS];
   for (int q = r0; q <= r1;) {
     const int i = q / CS, qe = mini(r1, i * CS + CS - 1), o = i - rl0; const float f = (q - i * CS) * iCS;
-    const f4 ds = (SK[o + 1] - SK[o]) * sp(iCS), dc = (CT[o + 1] - CT[o]) * sp(iCS); f4 S = SK[o] + (SK[o + 1] - SK[o]) * sp(f), C = CT[o] + (CT[o + 1] - CT[o]) * sp(f);
-    if (CT[o][3] > 0.997f && CT[o + 1][3] > 0.997f) { for (; q <= qe; q++, S += ds) pol[q] = tone(T8, q >= rT ? S : col[q]); continue; }
+    const f4 ds = (SK[o + 1] - SK[o]) * sp(iCS), dc = (CT[o + 1] - CT[o]) * sp(iCS), dg = (BL[o + 1] - BL[o]) * sp(iCS); f4 S = SK[o] + (SK[o + 1] - SK[o]) * sp(f), C = CT[o] + (CT[o + 1] - CT[o]) * sp(f), G = BL[o] + (BL[o + 1] - BL[o]) * sp(f);
+    if (BN) { const int b = bo + mini(NBY - 1, (int)(q * kb)); const float T = C[3]; f4 B = (q >= rT ? S : col[q]) * sp(T) + C; B = min4(max4(B - sp(1.02f), sp(0)), sp(7)); B[3] = q >= rT ? T : 0; BN[b] += B; BC[b] += 1; }
+    if (CT[o][3] > 0.997f && CT[o + 1][3] > 0.997f) { for (; q <= qe; q++, S += ds, G += dg) pol[q] = tone(T8, (q >= rT ? S : col[q]) + G, DZ[q & 7]); continue; }
     float z = CZ[o * 2] + (CZ[o * 2 + 2] - CZ[o * 2]) * f, k0 = CZ[o * 2 + 1] + (CZ[o * 2 + 3] - CZ[o * 2 + 1]) * f; const float dz = (CZ[o * 2 + 2] - CZ[o * 2]) * iCS, dk = (CZ[o * 2 + 3] - CZ[o * 2 + 1]) * iCS;
-    for (; q <= qe; q++, S += ds, C += dc, z += dz, k0 += dk) {
+    for (; q <= qe; q++, S += ds, C += dc, G += dg, z += dz, k0 += dk) {
       f4 B = q >= rT ? S : col[q]; const float T = C[3], op = 1 - T;
       if (op > 0.003f && z > 1e-9f) {
         const float iD = z / op; float w = 1;
         if (q < rT) w = clampf((dep[q] * iD - 1) * 8.333f + 0.5f, 0, 1);
         if (w > 0) {
-          float T2 = T, br = w; const float D = 1 / iD;
-          if (D < 29000 && k0 > 0.02f) {
+          float T2 = T, br = w;
+          if (k0 > 0.02f) {
             // full-resolution erosion anchored to the cloud surface in world space; every weight is continuous
-            const float hy = (CY + slope[q] * D) * 0.115f, wx = (cX + sA * D) * 0.094f + hy, wy = (cZ - cA * D) * 0.094f + hy * 0.7f, lod = clampf((D - 2600) * 2.2727e-4f, 0, 1); float k = 0;
-            if (lod < 1) k = wisp2(WT, wx, wy) * (1 - lod) * (D / (D + 1100));
-            if (lod > 0) k += wisp2(WT, wx * 0.27f + 31, wy * 0.27f + 17) * lod * (1 - D * (1 / 30000.f));
-            else if (D < 1500) k += wisp2(WT, wx * 3.1f + 7, wy * 3.1f + 3) * 0.35f * (1 - D * (1 / 1500.f)) * (D / (D + 300));
-            k *= 0.0078f * k0;
-            T2 = clampf(T - k * 3 * op * T, 0, 1); br = ((w * (1 - T2)) / op) * (1 + k * 0.24f);
+            if ((q & 1) || q != lastq + 1) {
+              const float D = 1 / iD, jump = (iD - lastI) * D * 55; lastI = iD; er = 0;
+              if (D < 29000) {
+                const float hy = (CY + slope[q] * D) * 0.115f, wx = (cX + sA * D) * 0.094f + hy, wy = (cZ - cA * D) * 0.094f + hy * 0.7f, lod = clampf((D - 2600) * 2.2727e-4f, 0, 1);
+                if (lod < 1) er = wisp2(WT, wx, wy) * (1 - lod) * (D / (D + 1100));
+                if (lod > 0) er += wisp2(WT, wx * 0.27f + 31, wy * 0.27f + 17) * lod * (1 - D * (1 / 30000.f));
+                else if (D < 1500) er += wisp2(WT, wx * 3.1f + 7, wy * 3.1f + 3) * 0.35f * (1 - D * (1 / 1500.f)) * (D / (D + 300));
+                er *= 0.0078f / (1 + jump * jump) * clampf((D - 420) * 1.1e-3f, 0, 1);
+              }
+            }
+            lastq = q; const float k = er * k0; T2 = clampf(T - k * 3 * op * T, 0, 1); br = ((w * (1 - T2)) / op) * (1 + k * 0.24f);
           }
           B = B * sp(1 - (1 - T2) * w) + C * sp(br);
         }
       }
-      pol[q] = tone(T8, B);
+      pol[q] = tone(T8, B + G, DZ[q & 7]);
     }
   }
   const int nE = c->I[I_ROWT], *eRow = PTR(int, I_EROW); const float* eFr = PTR(float, I_EFR);
@@ -457,35 +506,47 @@ static void compose(Ctx* c, float sA, float cA, int r0, int r1, int rT, int* pol
   }
 }
 
-/** Renders polar columns [a, b). */
+/** Renders polar columns [a, b). Column n lands at n + I_LC of the worker's own buffer. */
 X(columns)(Ctx* c, int a, int b) {
-  const float *p = c->F, *COLA = PTR(float, I_COLA); const int *lo = PTR(int, I_ROWLO), *hi = PTR(int, I_ROWHI); const f4 *LUT = PTR(f4, I_LUT), *CLD = PTR(f4, I_CLD), *SKY = PTR(f4, I_SKY); const float* CLZ = PTR(float, I_CLZ);
-  f4 *CT = PTR(f4, I_CT), *SK = PTR(f4, I_SK); float *CZ = PTR(float, I_CZ), *IDP = PTR(float, I_IDP), *TDP = PTR(float, I_TDP), *dep = PTR(float, I_DEP);
+  const float *p = c->F, *COLA = PTR(float, I_COLA); const int *lo = PTR(int, I_ROWLO), *hi = PTR(int, I_ROWHI), lc = c->I[I_LC]; const f4 *LUT = PTR(f4, I_LUT), *CLD = PTR(f4, I_CLD), *SKY = PTR(f4, I_SKY); const float* CLZ = PTR(float, I_CLZ);
+  f4 *CT = PTR(f4, I_CT), *SK = PTR(f4, I_SK); float *CZ = PTR(float, I_CZ), *IDP = PTR(float, I_IDP), *dep = PTR(float, I_DEP); f4* TDP = PTR(f4, I_TDP);
   const int CS = c->I[I_CS], rl0 = c->I[I_RL0], NR = c->I[I_NR], NLc = c->I[I_NL], rB = c->I[I_RB], stride = c->I[I_STRIDE], DS = c->I[I_DS], pole = c->I[I_POLE], hI = (int)p[F_HZI]; const float iCS = 1.f / CS, hF = p[F_HZF], hT = p[F_HZT];
   const f4 gain = V3(FG) * sp(p[EX]);
   for (int n = a; n < b; n++) {
     const int r0 = lo[n], r1 = hi[n]; if (r1 < r0) continue;
     const float sA = COLA[n * 4], cA = COLA[n * 4 + 1], ia = COLA[n * 4 + 2]; const int ai = mini(SA - 2, (int)ia); const float da = ia - ai;
-    const f4 *L = LUT + hI * SA + ai, h0 = L[0] + (L[1] - L[0]) * sp(da), h1 = L[SA] + (L[SA + 1] - L[SA]) * sp(da); f4 h = (h0 + (h1 - h0) * sp(hF)) * gain; const float l = (h[0] + h[1] + h[2]) * (1 / 3.f);
+    const f4 *L = LUT + hI * SA + ai, h0 = L[0] + (L[1] - L[0]) * sp(da), h1 = L[SA] + (L[SA + 1] - L[SA]) * sp(da); f4 h = grade((h0 + (h1 - h0) * sp(hF)) * gain, p[SAT]); const float l = (h[0] + h[1] + h[2]) * (1 / 3.f);
     h += ((f4){ l, l * 1.01f, l * 1.03f, 0 } - h) * sp(hT);
     const float jf = n * iCS; const int j0 = mini(NLc - 1, (int)jf), j1 = pole ? (j0 + 1 == NLc ? 0 : j0 + 1) : mini(NLc - 1, j0 + 1); const float t = jf - j0; const f4 t4 = sp(t);
     for (int q = maxi(0, r0 / CS - rl0), e = mini(NR - 1, r1 / CS + 1 - rl0), u = j0 * NR, v = j1 * NR; q <= e; q++) {
       CT[q] = CLD[u + q] + (CLD[v + q] - CLD[u + q]) * t4; SK[q] = SKY[u + q] + (SKY[v + q] - SKY[u + q]) * t4;
       CZ[q * 2] = CLZ[(u + q) * 2] + (CLZ[(v + q) * 2] - CLZ[(u + q) * 2]) * t; CZ[q * 2 + 1] = CLZ[(u + q) * 2 + 1] + (CLZ[(v + q) * 2 + 1] - CLZ[(u + q) * 2 + 1]) * t;
     }
-    const int rT = march(c, sA, cA, r0, r1), nW = land(c, sA, cA, r0, rT, h);
+    int mir = 0; const int rT = march(c, sA, cA, r0, r1);
+#if defined(ABL) && ABL < 1
+    continue;
+#endif
+    const int nW = land(c, sA, cA, r0, rT, h, &mir);
+#if defined(ABL) && ABL < 2
+    continue;
+#endif
     if (nW) water(c, sA, cA, nW, h);
-    if (nW || p[WE] > 0.05f) reflect(c, r0, rT, COLA[n * 4 + 3], ai, da);
-    compose(c, sA, cA, r0, r1, rT, PTR(int, I_POL) + n * stride - rB);
+    if (nW || mir || p[WE] > 0.05f) reflect(c, r0, rT, COLA[n * 4 + 3], ai, da);
+#if defined(ABL) && ABL < 3
+    continue;
+#endif
+    int* pol = PTR(int, I_POL) + (n + lc) * stride - rB; compose(c, sA, cA, r0, r1, rT, pol, n);
+    // a little of the edge colour past the covered span, for the moments the view outruns the prediction
+    for (int q = r1 + 1, e = mini(rB + stride - 1, r1 + 140), k = pol[r1]; q <= e; q++) pol[q] = k; for (int q = maxi(rB, r0 - 140), k = pol[r0]; q < r0; q++) pol[q] = k;
     PTR(int, I_TMPC)[n] = rT;
     if (!(n & 3)) {
-      float *D = IDP + (n >> 2) * DS, *E = TDP + (n >> 2) * DS;
+      float *D = IDP + ((n + lc) >> 2) * DS; f4* E = TDP + ((n + lc) >> 2) * DS;
       for (int q = rB + ((r0 - rB + 3) & ~3); q <= r1; q += 4) {
-        const float o = q * iCS; const int i = (int)o, k = i - rl0; const float f = o - i, op = 1 - (CT[k][3] + (CT[k + 1][3] - CT[k][3]) * f), z = CZ[k * 2] + (CZ[k * 2 + 2] - CZ[k * 2]) * f, g = q < rT ? 1 / dep[q] : 0;
-        D[(q - rB) >> 2] = z > g * op ? z + g * (1 - op) : g; E[(q - rB) >> 2] = q < rT ? dep[q] : 1e9f;
+        const float o = q * iCS; const int i = (int)o, k = i - rl0; const float f = o - i, T = CT[k][3] + (CT[k + 1][3] - CT[k][3]) * f, op = 1 - T, z = CZ[k * 2] + (CZ[k * 2 + 2] - CZ[k * 2]) * f, g = q < rT ? 1 / dep[q] : 0;
+        D[(q - rB) >> 2] = z > g * op ? z + g * (1 - op) : g; E[(q - rB) >> 2] = (f4){ q < rT ? dep[q] : 1e9f, T, z > 1e-9f ? op / z : 90000, 0 };
       }
       // hold the last depth past the covered span so edge lookups stay sane
-      const int e0 = (((r0 - rB + 3) & ~3)) >> 2, e1 = (r1 - rB) >> 2; if (e1 >= e0) { if (e0 > 0) D[e0 - 1] = D[e0]; D[e1 + 1] = D[e1]; }
+      const int e0 = (((r0 - rB + 3) & ~3)) >> 2, e1 = (r1 - rB) >> 2; if (e1 >= e0) { for (int k = maxi(0, e0 - 36); k < e0; k++) { D[k] = D[e0]; E[k] = E[e0]; } for (int k = e1 + 1; k <= mini(DS - 2, e1 + 36); k++) { D[k] = D[e1]; E[k] = E[e1]; } }
     }
   }
 }
@@ -500,7 +561,7 @@ X(cells)(Ctx* c, int a, int b) {
     const float df = gx * sA - gz * cA, dl = gx * cA + gz * sA;
     for (int r = lo[j]; r <= hi[j]; r++) {
       const int o = j * NR + r - rl0; const float s = slope[r * CS], e = SKYE[r]; const int ie = mini(SE - 2, (int)e); const f4 *L = LUT + ie * SA + ai, u = L[0] + (L[1] - L[0]) * da, v = L[SA] + (L[SA + 1] - L[SA]) * da, S = (u + (v - u) * sp(e - ie)) * gain;
-      SKY[o] = S + (hz - S) * sp(HZE[r]);
+      SKY[o] = grade(S + (hz - S) * sp(HZE[r]), p[SAT]);
       if (!G) { CLD[o] = (f4){ 0, 0, 0, 1 }; CLZ[o * 2] = CLZ[o * 2 + 1] = 0; continue; }
       // where was this piece of cloud when the sky was rendered? two fixed-point steps through its depth
       float da2 = 0, s1 = s, q = 0, hh = 1; int i0 = 0, i1 = 0, k0 = 0; float fu = 0, fv = 0;
@@ -520,101 +581,186 @@ X(cells)(Ctx* c, int a, int b) {
   }
 }
 
-/** Limited unsharp mask on the polar buffer, so an upscaled view keeps its bite without halos. */
+/** Limited unsharp mask on local columns [a, b) of one share, so an upscaled view keeps its bite without halos. */
 X(sharp)(Ctx* c, int a, int b, int k) {
-  const int stride = c->I[I_STRIDE], rB = c->I[I_RB], nC = c->I[I_NC], *lo = PTR(int, I_ROWLO), *hi = PTR(int, I_ROWHI); int *pol = PTR(int, I_POL), *prev = PTR(int, I_WI), *cur = PTR(int, I_WH);
-  for (int n = maxi(1, a); n < mini(b, nC - 1); n++) {
-    const int r0 = lo[n] - rB, r1 = hi[n] - rB; int* P = pol + n * stride;
-    if (n == a || n == 1) for (int r = 0; r < stride; r++) prev[r] = P[r - stride];
-    if (r1 < r0) { for (int r = 0; r < stride; r++) prev[r] = P[r]; continue; }
-    for (int r = r0; r <= r1; r++) cur[r] = P[r];
+  const int stride = c->I[I_STRIDE], rB = c->I[I_RB], lc = c->I[I_LC], *lo = PTR(int, I_ROWLO), *hi = PTR(int, I_ROWHI), *top_ = PTR(int, I_TMPC); int *pol = PTR(int, I_POL), *prev = PTR(int, I_WI), *cur = PTR(int, I_WH);
+  for (int r = 0; r < stride; r++) prev[r] = pol[a * stride + r];
+  for (int n = a; n < b; n++) {
+    const int r0 = lo[n - lc] - rB, r1 = mini(hi[n - lc], top_[n - lc] + 3) - rB, nx = n + 1 < b ? stride : 0; int* P = pol + n * stride;
+    if (r1 <= r0) { for (int r = 0; r < stride; r++) prev[r] = P[r]; continue; }
+    for (int r = 0; r < stride; r++) cur[r] = P[r];
     int r = r0 + 1;
 #ifdef __wasm_simd128__
     const v128_t kk = wasm_i16x8_splat(k), top = wasm_i16x8_splat(18), bot = wasm_i16x8_splat(-18);
     for (; r + 4 <= r1; r += 4) {
-      const v128_t m = wasm_v128_load(cur + r), u = wasm_v128_load(cur + r - 1), d = wasm_v128_load(cur + r + 1), l = wasm_v128_load(prev + r), t = wasm_v128_load(P + r + stride);
+      const v128_t m = wasm_v128_load(cur + r), u = wasm_v128_load(cur + r - 1), d = wasm_v128_load(cur + r + 1), l = wasm_v128_load(prev + r), t = wasm_v128_load(P + r + nx);
 #define HALF(E) ({ v128_t g = wasm_i16x8_sub(wasm_i16x8_shl(E(m), 2), wasm_i16x8_add(wasm_i16x8_add(E(u), E(d)), wasm_i16x8_add(E(l), E(t)))); wasm_i16x8_add(E(m), wasm_i16x8_max(bot, wasm_i16x8_min(top, wasm_i16x8_shr(wasm_i16x8_mul(g, kk), 6)))); })
       wasm_v128_store(P + r, wasm_u8x16_narrow_i16x8(HALF(wasm_u16x8_extend_low_u8x16), HALF(wasm_u16x8_extend_high_u8x16)));
     }
 #endif
     for (; r < r1; r++) {
-      const int m = cur[r], g = (m >> 8) & 255; int d = (((g << 2) - ((cur[r - 1] >> 8) & 255) - ((cur[r + 1] >> 8) & 255) - ((prev[r] >> 8) & 255) - ((P[r + stride] >> 8) & 255)) * k) >> 6; d = maxi(-18, mini(18, d));
+      const int m = cur[r], g = (m >> 8) & 255; int d = (((g << 2) - ((cur[r - 1] >> 8) & 255) - ((cur[r + 1] >> 8) & 255) - ((prev[r] >> 8) & 255) - ((P[r + nx] >> 8) & 255)) * k) >> 6; d = maxi(-18, mini(18, d));
       P[r] = mini(255, maxi(0, (m & 255) + d)) | (mini(255, maxi(0, g + d)) << 8) | (mini(255, maxi(0, ((m >> 16) & 255) + d)) << 16);
     }
     int* t = prev; prev = cur; cur = t;
   }
 }
-
-// ── display warp ─────────────────────────────────────────────────────────────
-/** Polar coordinates, in the pass's own frame, of the world point seen along a view ray. */
-IN void vertex(Ctx* c, float vx, float vy, int moved, float* ou, float* ov) {
-  const float *p = c->F, *B = p + F_VB, f = p[F_VF]; const float dx = B[6] * f + B[0] * vx + B[3] * vy, dy = B[7] * f + B[1] * vx + B[4] * vy, dz = B[8] * f + B[2] * vx + B[5] * vy;
-  const float h = sqrf(dx * dx + dz * dz) + 1e-6f, ih = 1 / h, s = dy * ih, nx = dx * ih, nz = dz * ih, a0 = p[F_AZ0]; float az = wrapPi(atan22(dx, -dz) - a0), s1 = s;
-  if (moved) {
-    const float *D = PTR(float, I_IDP), uS = p[F_US], vS = p[F_VS], c0 = p[F_C0], rB = c->I[I_RB], df = p[F_DX] * nx + p[F_DZ] * nz, dl = p[F_DZ] * nx - p[F_DX] * nz, dY = p[F_DY]; const int DS = c->I[I_DS], nC = c->I[I_NC], pole = c->I[I_POLE], nQ = (nC >> 2) - 1; float da = 0;
-    for (int it = 0; it < 2; it++) {
-      float u = (az + da + a0) * uS - c0; if (pole) { if (u < 0) u += nC; else if (u >= nC) u -= nC; }
-      const float gu = clampf(u * 0.25f, 0, nQ - 0.01f), gv = clampf(((s1 > 1 ? 2 - 1 / s1 : s1 < -1 ? -2 - 1 / s1 : s1) + 2) * vS * 0.25f - rB * 0.25f, 0, DS - 2.01f); const int i = (int)gu, j = (int)gv; const float fu = gu - i, fv = gv - j, *A = D + i * DS + j, *C = A + DS;
-      const float q = (A[0] * (1 - fv) + A[1] * fv) * (1 - fu) + (C[0] * (1 - fv) + C[1] * fv) * fu, e = maxf(0.05f, 1 + df * q), l = dl * q, t = l / e;
-      da = absf(t) < 0.5f ? t * (1 - t * t * 0.3333f) : atan22(l, e); s1 = (s + dY * q) / sqrf(e * e + l * l);
+/** Marks the 8 x 8 blocks of local columns [a, b) that a bilinear patch through their corners reproduces to within `th` levels. */
+X(flatmap)(Ctx* c, int a, int b, int th) {
+  const int stride = c->I[I_STRIDE], fh = (stride + 7) >> 3, *pol = PTR(int, I_POL); u8* F = PTR(u8, I_FLT);
+  for (int n = a; n < b; n += 8) for (int r = 0; r < fh; r++) {
+    u8* o = F + (n >> 3) * fh + r; *o = 0; if (b - n < 8 || stride - r * 8 < 8) continue;
+#ifdef __wasm_simd128__
+    const int *P0 = pol + n * stride + r * 8, *P7 = P0 + 7 * stride;
+    const v128_t A = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(P0)), B = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(P0 + 7)), C = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(P7)), D = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(P7 + 7)), lim = wasm_i16x8_splat(th * 49), rng = wasm_i16x8_splat(34);
+    // reject strong gradients first: a kink between two of them would show
+    v128_t bad = wasm_v128_or(wasm_i16x8_gt(wasm_i16x8_abs(wasm_i16x8_sub(A, D)), rng), wasm_i16x8_gt(wasm_i16x8_abs(wasm_i16x8_sub(B, C)), rng)); if (wasm_i64x2_extract_lane(bad, 0) & 0xffffffffffffll) continue;
+    int ok = 1;
+    for (int k = 0; k < 8 && ok; k++) {
+      const int* P = P0 + k * stride; const v128_t l = wasm_i16x8_add(wasm_i16x8_mul(A, wasm_i16x8_splat(7 - k)), wasm_i16x8_mul(C, wasm_i16x8_splat(k))), h = wasm_i16x8_add(wasm_i16x8_mul(B, wasm_i16x8_splat(7 - k)), wasm_i16x8_mul(D, wasm_i16x8_splat(k)));
+      const v128_t ll = wasm_i64x2_shuffle(l, l, 0, 0), st = wasm_i64x2_shuffle(wasm_i16x8_sub(h, l), l, 0, 0), p0 = wasm_v128_load(P), p1 = wasm_v128_load(P + 4), f9 = wasm_i16x8_splat(49); v128_t e = wasm_i16x8_splat(0);
+#define DEV(px, m0, m1) e = wasm_i16x8_max(e, wasm_i16x8_abs(wasm_i16x8_sub(wasm_i16x8_mul(px, f9), wasm_i16x8_add(wasm_i16x8_mul(ll, wasm_i16x8_splat(7)), wasm_i16x8_mul(st, wasm_i16x8_const(m0, m0, m0, m0, m1, m1, m1, m1))))));
+      DEV(wasm_u16x8_extend_low_u8x16(p0), 0, 1) DEV(wasm_u16x8_extend_high_u8x16(p0), 2, 3) DEV(wasm_u16x8_extend_low_u8x16(p1), 4, 5) DEV(wasm_u16x8_extend_high_u8x16(p1), 6, 7)
+      bad = wasm_i16x8_gt(e, lim); ok = !((wasm_i64x2_extract_lane(bad, 0) | wasm_i64x2_extract_lane(bad, 1)) & 0xffffffffffffll);
     }
-    az = wrapPi(az + da);
+    *o = ok;
+#endif
   }
-  *ou = az; *ov = s1 > 1 ? 2 - 1 / s1 : s1 < -1 ? -2 - 1 / s1 : s1;
 }
-/** Warp mesh for the strip starting at x0: one vertex every 8 display pixels. */
-X(grid)(Ctx* c, int x0, int gw, int gh, int moved) {
-  float *U = PTR(float, I_GU), *V = PTR(float, I_GV); const float hw = c->F[F_VW] * 0.5f, hh = c->F[F_VH] * 0.5f, shim = c->F[105], vS = c->F[F_VS], tm = c->F[TM];
-  for (int j = 0, o = 0; j < gh; j++) for (int i = 0; i < gw; i++, o++) {
-    vertex(c, x0 + i * 8 + 0.5f - hw, hh - (j * 8 + 0.5f), moved, U + o, V + o);
-    if (shim > 0.02f) { const float e = V[o] + 0.03f; if (e > -0.14f && e < 0.09f) { const float ph = tm * 1.75f + (x0 + i * 8) * 0.027f + j * 0.334f, w = ph - (int)ph, t = w < 0.5f ? w * 4 - 1 : 3 - w * 4; V[o] += (shim / vS) * exp1(e * e * 420) * t * (1.5f - 0.5f * t * t); } }
+
+// ── display: runs on the page's own thread ───────────────────────────────────
+#define SEL(m, a, b) ((f4)(((m) & (i4)(a)) | (~(m) & (i4)(b))))
+IN f4 abs4(f4 a) { return (f4)((i4)a & 0x7fffffff); }
+#ifdef __wasm_simd128__
+IN f4 root4(f4 a) { return sqrt4(a); }
+#else
+IN f4 root4(f4 a) { for (int i = 0; i < 4; i++) a[i] = sqrf(a[i]); return a; }
+#endif
+/** Four arctangents, 1e-5 rad. */
+IN f4 atan24(f4 y, f4 x) {
+  const f4 ax = abs4(x), ay = abs4(y); const i4 sw = ay > ax; const f4 a = SEL(sw, ax, ay) / (SEL(sw, ay, ax) + sp(1e-20f)), s = a * a;
+  f4 r = a * (sp(0.99997726f) + s * (sp(-0.33262347f) + s * (sp(0.19354346f) + s * (sp(-0.11643287f) + s * (sp(0.05265332f) + s * sp(-0.0117212f))))));
+  r = SEL(sw, sp(1.57079633f) - r, r); r = SEL(x < sp(0), sp(3.14159265f) - r, r); return (f4)((i4)r ^ ((i4)y & (int)0x80000000));
+}
+IN f4 wrap4(f4 a) { a = SEL(a > sp(3.14159265f), a - sp(6.28318531f), a); return SEL(a < sp(-3.14159265f), a + sp(6.28318531f), a); }
+IN f4 vmap4(f4 s) { const f4 b = SEL(abs4(s) > sp(1), s, sp(1)), k = sp(1) / b; return SEL(s > sp(1), sp(2) - k, SEL(s < sp(-1), sp(-2) - k, s)); }
+IN f4 lim4(f4 a, f4 lo, f4 hi) { a = SEL(a < lo, lo, a); return SEL(a > hi, hi, a); }
+
+/** Polar texel under every eighth display pixel: the world point seen along each view ray, found in the frame the pass was rendered in. gs = floats per mesh row, a multiple of 4. */
+X(grid)(Ctx* c, int gw, int gh, int gs, int moved) {
+  float *U = PTR(float, I_GU), *V = PTR(float, I_GV), *Q = PTR(float, I_GQ); const float *p = c->F, *B = p + F_VB, f = p[F_VF], hw = p[F_VW] * 0.5f, hh = p[F_VH] * 0.5f, a0 = p[F_AZ0], uS = p[F_US], vS = p[F_VS], rB = c->I[I_RB], shim = p[105], tm = p[TM];
+  const float* D = PTR(float, I_IDP); const int DS = c->I[I_DS], nC = c->I[I_NC], stride = c->I[I_STRIDE], pole = c->I[I_POLE]; const float nQ = ((nC + 3) >> 2) - 1.01f, nV = DS - 2.01f;
+  const f4 uo = sp(a0 * uS - p[F_C0]), mU = sp(nC - 1.02f), mV = sp(stride - 2.02f), us = sp(uS), vs = sp(vS), vo = sp(2 * vS - rB), dX = sp(p[F_DX]), dY = sp(p[F_DY]), dZ = sp(p[F_DZ]), one = sp(1), zero = sp(0);
+  for (int j = 0; j < gh; j++) {
+    const float vy = hh - (j * 8 + 0.5f); const f4 X0 = sp(B[6] * f + B[3] * vy), Y0 = sp(B[7] * f + B[4] * vy), Z0 = sp(B[8] * f + B[5] * vy);
+    for (int i = 0; i < gw; i += 4) {
+      const float x = i * 8 + 0.5f - hw; const f4 vx = { x, x + 8, x + 16, x + 24 }, dx = X0 + sp(B[0]) * vx, dy = Y0 + sp(B[1]) * vx, dz = Z0 + sp(B[2]) * vx, ih = one / root4(dx * dx + dz * dz + sp(1e-9f)), s = dy * ih; f4 az = wrap4(atan24(dx, -dz) - sp(a0)), s1 = s;
+      if (moved) {
+        const f4 nx = dx * ih, nz = dz * ih, df = dX * nx + dZ * nz, dl = dZ * nx - dX * nz; f4 q = j ? *(const f4*)(Q + i) : zero, da = zero;
+        for (int it = j ? 1 : 0; it < 3; it++) {
+          const f4 e0 = one + df * q, e = SEL(e0 < sp(0.05f), sp(0.05f), e0), l = dl * q; da = atan24(l, e); s1 = (s + dY * q) / root4(e * e + l * l);
+          if (it == 2) break;
+          f4 u = (az + da) * us + uo; if (pole) { u = SEL(u < zero, u + sp(nC), u); u = SEL(u >= sp(nC), u - sp(nC), u); }
+          const f4 gu = lim4(u * sp(0.25f), zero, sp(nQ)), gv = lim4((vmap4(s1) * vs + vo) * sp(0.25f), zero, sp(nV));
+          for (int k = 0; k < 4; k++) { const int m = (int)gu[k], n = (int)gv[k]; const float fu = gu[k] - m, fv = gv[k] - n, *A = D + m * DS + n, *C = A + DS; q[k] = (A[0] * (1 - fv) + A[1] * fv) * (1 - fu) + (C[0] * (1 - fv) + C[1] * fv) * fu; }
+        }
+        *(f4*)(Q + i) = q; az = wrap4(az + da);
+      }
+      const f4 u = az * us + uo; *(f4*)(U + j * gs + i) = pole ? u : lim4(u, zero, mU); *(f4*)(V + j * gs + i) = lim4(vmap4(s1) * vs + vo, zero, mV);
+    }
+    if (shim > 0.02f) for (int i = 0; i < gw; i++) { const float e = (V[j * gs + i] + rB) / vS - 1.97f; if (e > -0.14f && e < 0.09f) { const float ph = tm * 1.75f + i * 0.216f + j * 0.334f, w = ph - (int)ph, t = w < 0.5f ? w * 4 - 1 : 3 - w * 4; V[j * gs + i] = clampf(V[j * gs + i] + shim * exp1(e * e * 420) * t * (1.5f - 0.5f * t * t), 0, stride - 2.02f); } }
   }
+}
+/** Grows the busy blocks by one, so testing the block under a cell's centre covers all of its footprint. */
+X(dilate)(Ctx* c, int bw, int bh, int src) {
+  const u8* S = (const u8*)src; u8* D = PTR(u8, I_FLT);
+  for (int i = 0; i < bw; i++) for (int j = 0; j < bh; j++) { int ok = 1; for (int a = maxi(0, i - 1); a <= mini(bw - 1, i + 1); a++) for (int b = maxi(0, j - 1); b <= mini(bh - 1, j + 1); b++) ok &= S[a * bh + b]; D[i * bh + j] = ok; }
 }
 IN int bil(const int* A, const int* C, int fu, int fv) {
   const int w3 = fu * fv, w2 = (fu << 4) - w3, w1 = (fv << 4) - w3, w0 = 256 - w1 - w2 - w3, e = A[0], g = A[1], h = C[0], k = C[1];
   return 0xff000000 | (((u32)((e & M) * w0 + (g & M) * w1 + (h & M) * w2 + (k & M) * w3) >> 8) & M) | ((((e & 0xff00) >> 8) * w0 + ((g & 0xff00) >> 8) * w1 + ((h & 0xff00) >> 8) * w2 + ((k & 0xff00) >> 8) * w3) & 0xff00);
 }
-/** Bilinear resample of the polar buffer to the screen strip, 16.16 fixed point, plus the interpolated glare mesh. */
-X(warp)(Ctx* c, int x0, int gw, int gh, int sw, int H, int g0, int gs, int moved) {
-  const float *U = PTR(float, I_GU), *V = PTR(float, I_GV), *p = c->F; const int *pol = PTR(int, I_POL), stride = c->I[I_STRIDE], nC = c->I[I_NC], pole = c->I[I_POLE]; int* out = PTR(int, I_OUT); const float uS = p[F_US], vS = p[F_VS], rB = c->I[I_RB], k0 = p[F_AZ0] * uS - p[F_C0] + (pole ? nC * 2 : 0), pxs = p[F_PXS], pys = p[F_PYS], mU = nC - 1.02f, mV = stride - 2.02f; const float* GL = PTR(float, I_GLR);
+#ifdef __wasm_simd128__
+/** Two weighted texel pairs of one sample; JOIN adds the pairs of two samples. */
+#define TAKE(m, u, v) { int iu = (u) >> 16, C = stride; if (pole) { while (iu >= nC) iu -= nC; if (iu + 1 == nC) C = -iu * stride; } const int* P = pol + iu * stride + ((v) >> 16); const v128_t s = wasm_v128_load64_lane(P + C, wasm_v128_load64_zero(P), 1), *w = (const v128_t*)(WT + ((((v) >> 7) & 480) | (((u) >> 11) & 30))); m = wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(s), w[0]), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(s), w[1])); }
+#define JOIN(a, b) wasm_i16x8_add(wasm_i64x2_shuffle(a, b, 0, 2), wasm_i64x2_shuffle(a, b, 1, 3))
+#endif
+IN void cell(const int* pol, const s8* WT, int stride, int nC, int pole, int* out, int W, int xb, int xe, int yb, int ye, int ua, int ub, int uc, int ud, int va, int vb, int vc, int vd) {
+  for (int y = yb; y < ye; y++) {
+    const int t = y - yb, us = ua + ((uc - ua) >> 3) * t, vs = va + ((vc - va) >> 3) * t, ue = ub + ((ud - ub) >> 3) * t, vf = vb + ((vd - vb) >> 3) * t, du = (ue - us) >> 3, dv = (vf - vs) >> 3; int u = us, v = vs, *q = out + y * W + xb, x = xb;
+#ifdef __wasm_simd128__
+    const v128_t full = wasm_i32x4_splat(0xff000000);
+    v128_t U4 = wasm_i32x4_make(u, u + du, u + 2 * du, u + 3 * du), V4 = wasm_i32x4_make(v, v + dv, v + 2 * dv, v + 3 * dv); const v128_t dU = wasm_i32x4_splat(du * 4), dV = wasm_i32x4_splat(dv * 4), sd = wasm_i32x4_splat(stride), nc = wasm_i32x4_splat(nC), n1 = wasm_i32x4_splat(nC - 1);
+    for (; x + 4 <= xe; x += 4, q += 4) {
+      v128_t iu = wasm_i32x4_shr(U4, 16); if (pole) { iu = wasm_i32x4_sub(iu, wasm_v128_and(wasm_i32x4_ge(iu, nc), nc)); iu = wasm_i32x4_sub(iu, wasm_v128_and(wasm_i32x4_ge(iu, nc), nc)); }
+      const v128_t ad = wasm_i32x4_shl(wasm_i32x4_add(wasm_i32x4_mul(iu, sd), wasm_i32x4_shr(V4, 16)), 2), wi = wasm_i32x4_shl(wasm_v128_or(wasm_v128_and(wasm_i32x4_shr(V4, 8), wasm_i32x4_splat(240)), wasm_v128_and(wasm_u32x4_shr(U4, 12), wasm_i32x4_splat(15))), 5);
+      const long long a0 = wasm_i64x2_extract_lane(ad, 0), a1 = wasm_i64x2_extract_lane(ad, 1), w0 = wasm_i64x2_extract_lane(wi, 0), w1 = wasm_i64x2_extract_lane(wi, 1); int s0 = stride, s1 = stride, s2 = stride, s3 = stride;
+      if (pole) { const v128_t c4 = wasm_v128_bitselect(wasm_i32x4_neg(wasm_i32x4_mul(iu, sd)), sd, wasm_i32x4_eq(iu, n1)); s0 = wasm_i32x4_extract_lane(c4, 0); s1 = wasm_i32x4_extract_lane(c4, 1); s2 = wasm_i32x4_extract_lane(c4, 2); s3 = wasm_i32x4_extract_lane(c4, 3); }
+#define PICK(m, ofs, wo, C) { const int* P = (const int*)((const u8*)pol + (int)(ofs)); const v128_t s = wasm_v128_load64_lane(P + C, wasm_v128_load64_zero(P), 1), *w = (const v128_t*)((const u8*)WT + (int)(wo)); m = wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(s), w[0]), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(s), w[1])); }
+      v128_t a, b, e, d; PICK(a, a0, w0, s0) PICK(b, a0 >> 32, w0 >> 32, s1) PICK(e, a1, w1, s2) PICK(d, a1 >> 32, w1 >> 32, s3)
+      wasm_v128_store(q, wasm_v128_or(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(JOIN(a, b), 8), wasm_u16x8_shr(JOIN(e, d), 8)), full)); U4 = wasm_i32x4_add(U4, dU); V4 = wasm_i32x4_add(V4, dV);
+    }
+    u += du * (x - xb); v += dv * (x - xb);
+#endif
+    for (; x < xe; x++, u += du, v += dv) { int iu = u >> 16, C = iu + 1; if (pole) { while (iu >= nC) iu -= nC; C = iu + 1 == nC ? 0 : iu + 1; } *q++ = bil(pol + iu * stride + (v >> 16), pol + C * stride + (v >> 16), (u >> 12) & 15, (v >> 12) & 15); }
+  }
+}
+/** Bilinear resample of the polar buffer to the screen, 16.16 fixed point. Cells over smooth sky, haze and cloud are filled from their corners. */
+X(warp)(Ctx* c, int gw, int gh, int gs, int W, int H, int moved) {
+  const float *U = PTR(float, I_GU), *V = PTR(float, I_GV), *p = c->F; const int *pol = PTR(int, I_POL), stride = c->I[I_STRIDE], nC = c->I[I_NC], pole = c->I[I_POLE], fh = (stride + 7) >> 3; int* out = PTR(int, I_OUT); const u8* FL = PTR(u8, I_FLT); const s8* WT = PTR(s8, I_WTAB); const float pxs = p[F_PXS], pys = p[F_PYS], hC = nC * 0.5f; (void)moved;
   for (int j = 0; j < gh - 1; j++) for (int i = 0; i < gw - 1; i++) {
-    const int o = j * gw + i, xb = i * 8, xe = mini(sw, xb + 8), yb = j * 8, ye = mini(H, yb + 8); const float a = U[o]; float b = U[o + 1], e = U[o + gw], d = U[o + gw + 1];
-    const f4 *g = GL ? (const f4*)GL + g0 + j * gs + i : 0; int lit = 0; if (g) { const f4 m = max4(max4(g[0], g[1]), max4(g[gs], g[gs + 1])); lit = m[0] + m[1] + m[2] > 0.7f; }
+    const int o = j * gs + i, xb = i * 8, xe = mini(W, xb + 8), yb = j * 8, ye = mini(H, yb + 8); float a = U[o], b = U[o + 1], e = U[o + gs], d = U[o + gs + 1]; const float va = V[o], vb = V[o + 1], vc = V[o + gs], vd = V[o + gs + 1];
     if (pole) {
-      b = a + wrapPi(b - a); e = a + wrapPi(e - a); d = a + wrapPi(d - a);
-      if (pxs > x0 + xb - 30 && pxs < x0 + xe + 30 && pys > yb - 30 && pys < ye + 30) {
-        for (int y = yb; y < ye; y++) for (int x = xb; x < xe; x++) { float u, v; vertex(c, x0 + x + 0.5f - p[F_VW] * 0.5f, p[F_VH] * 0.5f - y - 0.5f, moved, &u, &v); u = (u + p[F_AZ0]) * uS; while (u < 0) u += nC; while (u >= nC) u -= nC; v = clampf((v + 2) * vS - rB, 0, mV); const int iu = (int)u, iv = (int)v; out[y * sw + x] = bil(pol + iu * stride + iv, pol + (iu + 1 >= nC ? 0 : iu + 1) * stride + iv, (int)((u - iu) * 16), (int)((v - iv) * 16)); }
+      a += nC; b += nC; e += nC; d += nC; if (b - a > hC) b -= nC; else if (a - b > hC) b += nC; if (e - a > hC) e -= nC; else if (a - e > hC) e += nC; if (d - a > hC) d -= nC; else if (a - d > hC) d += nC;
+      const float lo = minf(minf(a, b), minf(e, d)); if (lo < 0) { a += nC; b += nC; e += nC; d += nC; }
+      if (pxs > xb - 12 && pxs < xe + 12 && pys > yb - 12 && pys < ye + 12) { // the azimuths all meet here: nearest ring, single colour
+        const int k = pol[(int)clampf(va, 0, stride - 2)]; for (int y = yb; y < ye; y++) for (int x = xb; x < xe; x++) out[y * W + x] = k | 0xff000000; continue;
+      }
+    }
+#define FX(x) (int)((x) * 65536.f)
+#ifdef __wasm_simd128__
+    const float eu = maxf(absf(a - d), absf(b - e)), ev = maxf(absf(va - vd), absf(vb - vc));
+    if (eu < 13 && ev < 13 && xe - xb == 8 && ye - yb == 8) {
+      int cu = (int)((a + b + e + d) * 0.25f); while (cu >= nC) cu -= nC; const int cv = (int)((va + vb + vc + vd) * 0.25f);
+      if (FL[(cu >> 3) * fh + (cv >> 3)]) {
+        v128_t m0, m1, m2, m3; TAKE(m0, FX(a), FX(va)); TAKE(m1, FX(b), FX(vb)); TAKE(m2, FX(e), FX(vc)); TAKE(m3, FX(d), FX(vd));
+        const v128_t up = wasm_u16x8_shr(JOIN(m0, m1), 2), dn = wasm_u16x8_shr(JOIN(m2, m3), 2), dy = wasm_i16x8_shr(wasm_i16x8_sub(dn, up), 3), full = wasm_i32x4_splat(0xff000000), k1 = wasm_i16x8_const(0, 0, 0, 0, 1, 1, 1, 1), two = wasm_i16x8_splat(32); v128_t lr = up;
+        for (int y = 0; y < 8; y++, lr = wasm_i16x8_add(lr, dy)) {
+          const v128_t L = wasm_i64x2_shuffle(lr, lr, 0, 0), R = wasm_i64x2_shuffle(lr, lr, 1, 1), st = wasm_i16x8_shr(wasm_i16x8_sub(R, L), 3), s2 = wasm_i16x8_shl(st, 1), p0 = wasm_i16x8_add(wasm_i16x8_add(L, two), wasm_i16x8_mul(st, k1)), p1 = wasm_i16x8_add(p0, s2), p2 = wasm_i16x8_add(p1, s2), p3 = wasm_i16x8_add(p2, s2); int* q = out + (yb + y) * W + xb;
+          wasm_v128_store(q, wasm_v128_or(wasm_u8x16_narrow_i16x8(wasm_i16x8_shr(p0, 6), wasm_i16x8_shr(p1, 6)), full)); wasm_v128_store(q + 4, wasm_v128_or(wasm_u8x16_narrow_i16x8(wasm_i16x8_shr(p2, 6), wasm_i16x8_shr(p3, 6)), full));
+        }
         continue;
       }
     }
-#define FU(x) (int)((pole ? (x) * uS + k0 : clampf((x) * uS + k0, 0, mU)) * 65536.f)
-#define FV(x) (int)(clampf(((x) + 2) * vS - rB, 0, mV) * 65536.f)
-    const int ua = FU(a), ub = FU(b), uc = FU(e), ud = FU(d), va = FV(V[o]), vb = FV(V[o + 1]), vc = FV(V[o + gw]), vd = FV(V[o + gw + 1]);
-    for (int y = yb; y < ye; y++) {
-      const int t = y - yb, us = ua + ((uc - ua) >> 3) * t, vs = va + ((vc - va) >> 3) * t, ue = ub + ((ud - ub) >> 3) * t, vf = vb + ((vd - vb) >> 3) * t, du = (ue - us) >> 3, dv = (vf - vs) >> 3; int u = us, v = vs, *q = out + y * sw + xb;
-#ifdef __wasm_simd128__
-      const s8* WT = PTR(s8, I_WTAB);
-      v128_t acc = wasm_i16x8_splat(0), stp = acc;
-      if (lit) { const f4 l = (g[0] + (g[gs] - g[0]) * sp(t * 0.125f)) * sp(64), r = (g[1] + (g[gs + 1] - g[1]) * sp(t * 0.125f)) * sp(64); const v128_t A = wasm_i32x4_trunc_sat_f32x4((v128_t)l), D = wasm_i32x4_trunc_sat_f32x4((v128_t)((r - l) * sp(0.125f))); acc = wasm_i16x8_narrow_i32x4(A, A); stp = wasm_i16x8_narrow_i32x4(D, D); }
-#define FETCH(m) { int iu = u >> 16, C = stride; if (pole) { iu %= nC; if (iu + 1 == nC) C = -iu * stride; } const int* P = pol + iu * stride + (v >> 16); const v128_t s = wasm_v128_load64_lane(P + C, wasm_v128_load64_zero(P), 1), *w = (const v128_t*)(WT + (((v >> 7) & 480) | ((u >> 11) & 30))); m = wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(s), w[0]), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(s), w[1])); u += du; v += dv; }
-#define JOIN(a, b) wasm_u16x8_shr(wasm_i16x8_add(wasm_i64x2_shuffle(a, b, 0, 2), wasm_i64x2_shuffle(a, b, 1, 3)), 8)
-      int x = xb; const v128_t full = wasm_i32x4_splat(0xff000000);
-      if (lit) { stp = wasm_i16x8_shl(stp, 1); acc = wasm_i64x2_shuffle(acc, wasm_i16x8_add(acc, wasm_i16x8_shr(stp, 1)), 0, 2); }
-      for (; x + 4 <= xe; x += 4, q += 4) {
-        v128_t a, b, e4, d4; FETCH(a); FETCH(b); FETCH(e4); FETCH(d4); v128_t lo = JOIN(a, b), hi = JOIN(e4, d4);
-        if (lit) { lo = wasm_i16x8_add(lo, wasm_i16x8_shr(acc, 6)); acc = wasm_i16x8_add(acc, stp); hi = wasm_i16x8_add(hi, wasm_i16x8_shr(acc, 6)); acc = wasm_i16x8_add(acc, stp); }
-        wasm_v128_store(q, wasm_v128_or(wasm_u8x16_narrow_i16x8(lo, hi), full));
-      }
-      for (; x < xe; x++) { v128_t a; FETCH(a); a = JOIN(a, a); if (lit) a = wasm_i16x8_add(a, wasm_i16x8_shr(acc, 6)); *q++ = wasm_i32x4_extract_lane(wasm_u8x16_narrow_i16x8(a, a), 0) | 0xff000000; }
-#else
-      for (int x = xb; x < xe; x++, u += du, v += dv) {
-        int iu = u >> 16, C = iu + 1; if (pole) { iu %= nC; C = iu + 1 == nC ? 0 : iu + 1; }
-        int k = bil(pol + iu * stride + (v >> 16), pol + C * stride + (v >> 16), (u >> 12) & 15, (v >> 12) & 15);
-        if (lit) { const f4 l = g[0] + (g[gs] - g[0]) * sp(t * 0.125f), r = g[1] + (g[gs + 1] - g[1]) * sp(t * 0.125f), m = l + (r - l) * sp((x - xb) * 0.125f); k = 0xff000000 | mini(255, (k & 255) + (int)m[0]) | (mini(255, ((k >> 8) & 255) + (int)m[1]) << 8) | (mini(255, ((k >> 16) & 255) + (int)m[2]) << 16); }
-        *q++ = k;
-      }
 #endif
-    }
+    if (pole) cell(pol, WT, stride, nC, 1, out, W, xb, xe, yb, ye, FX(a), FX(b), FX(e), FX(d), FX(va), FX(vb), FX(vc), FX(vd)); else cell(pol, WT, stride, nC, 0, out, W, xb, xe, yb, ye, FX(a), FX(b), FX(e), FX(d), FX(va), FX(vb), FX(vc), FX(vd));
+  }
+}
+
+#ifdef __wasm_simd128__
+#define AV(a, b) wasm_u8x16_avgr(a, b)
+#endif
+IN int mix8(int a, int b, int w) { return (((a & M) * (8 - w) + (b & M) * w) >> 3 & M) | (((((a >> 8) & M) * (8 - w) + ((b >> 8) & M) * w) >> 3 & M) << 8); }
+/** One display row from two rows of a smaller picture: weight w/8 of b, then stretched 2 -> 4 or 2 -> 3 pixels. T holds the blended row with a pixel to spare at both ends. */
+IN void stretch(const int* a, const int* b, int w, int* T, int sw, int* o, int W, int two) {
+  int i = 0;
+#ifdef __wasm_simd128__
+  for (; i < sw; i += 4) { const v128_t x = wasm_v128_load(a + i), y = wasm_v128_load(b + i), h = AV(x, y); wasm_v128_store(T + i, w == 4 ? h : w == 2 ? AV(x, h) : AV(x, AV(x, h))); }
+#else
+  for (; i < sw; i++) T[i] = mix8(a[i], b[i], w);
+#endif
+  T[-1] = T[0]; T[sw] = T[sw - 1]; int x = 0; i = 0;
+#ifdef __wasm_simd128__
+  if (two) for (; x + 8 <= W; x += 8, i += 4) { const v128_t v = wasm_v128_load(T + i), l = wasm_v128_load(T + i - 1), r = wasm_v128_load(T + i + 1), e = AV(v, AV(v, l)), d = AV(v, AV(v, r)); wasm_v128_store(o + x, wasm_i32x4_shuffle(e, d, 0, 4, 1, 5)); wasm_v128_store(o + x + 4, wasm_i32x4_shuffle(e, d, 2, 6, 3, 7)); }
+  else for (; x + 8 <= W; x += 6, i += 4) { const v128_t v = wasm_v128_load(T + i), l = wasm_v128_load(T + i - 1), r = wasm_v128_load(T + i + 1), h = AV(v, r), e = AV(v, AV(v, AV(v, l))), d = AV(v, AV(v, h)), t = wasm_i32x4_shuffle(e, h, 0, 4, 2, 6); wasm_v128_store(o + x, wasm_i32x4_shuffle(t, d, 0, 1, 5, 2)); wasm_v128_store(o + x + 4, wasm_i32x4_shuffle(t, d, 3, 7, 3, 7)); }
+#endif
+  for (; x < W; x++) { if (two) { const int k = x >> 1; o[x] = mix8(T[k], T[x & 1 ? k + 1 : k - 1], 2); } else { const int k = x / 3 * 2, m = x % 3; o[x] = m == 0 ? mix8(T[k], T[k - 1], 1) : m == 1 ? mix8(T[k], T[k + 1], 4) : mix8(T[k + 1], T[k + 2], 1); } o[x] |= 0xff000000; }
+}
+/** Grows the sw x sh picture at `src` to W x H: twice the size, or half as big again. */
+X(grow)(const int* src, int sw, int sh, int* out, int W, int H, int* T, int two) {
+  for (int y = 0; y < H; y++) {
+    int k, n, w; if (two) { k = y >> 1; n = y & 1 ? k + 1 : k - 1; w = 2; } else { const int m = y % 3; k = y / 3 * 2 + (m == 2); n = m == 0 ? k - 1 : k + 1; w = m == 1 ? 4 : 1; }
+    k = mini(k, sh - 1); n = maxi(0, mini(n, sh - 1)); stretch(src + k * sw, src + n * sw, w, T + 4, sw, out + y * W, W, two);
   }
 }
 
@@ -626,6 +772,7 @@ static void cloudray(Ctx* c, float CY, float dx, float dy, float dz, float gr, f
   if (absf(dy) > 1e-5f) { const float a = (cb - CY) / dy, b = (ct - CY) / dy; t0 = maxf(0, minf(a, b)); t1 = minf(38000, maxf(a, b)); } else if (CY > cb && CY < ct) t1 = 38000;
   if (t1 > t0) {
     const float iY = CH / (ct - cb), ady = absf(dy) * iY, lim = ady > 1e-4f ? 0.9f / ady : 1e9f, X0 = p[0] + p[WX] + CTILE * 4, Z0 = p[2] + p[WZ] + CTILE * 4, iO = LN / CTILE, ox = p[LD] * 95, oy = p[LD + 1] * 95 * iY, oz = p[LD + 2] * 95;
+    const u16* G2 = PTR(u16, I_HM + 2); const float hT = p[F_HMAX] + 40;
     float t = t0 + 4, iC = 1, iL = 1; int lv = -1, nV = 512, nL = LN, fine = 0, miss = 0;
     for (int n = 0; n < 210 && t < t1; n++) {
       const int l = t < 5500 ? 0 : t < 19000 ? 1 : 2;
@@ -633,7 +780,11 @@ static void cloudray(Ctx* c, float CY, float dx, float dy, float dz, float gr, f
       float dt = minf(maxf(t * gr, 46), lim); if (fine) dt *= 0.45f + 0.75f * (1 - T);
       const float wx = X0 + dx * t, wz = Z0 + dz * t;
       const int oc = occ[((int)(wz * iO) & 127) * LN + ((int)(wx * iO) & 127)]; if (oc >= 128) { t += maxf(dt, (oc - 128) * 192.f + 60); fine = 0; continue; }
-      const float wy = CY + dy * t, y = (wy - cb) * iY - 0.5f; const int iy = y < 0 ? 0 : (int)y; if (iy >= CH - 1 || iy > oc) { t += maxf(dt, minf(lim, 130)); fine = 0; continue; }
+      const float wy = CY + dy * t, y = (wy - cb) * iY - 0.5f;
+      if (wy < hT && G2) { // 96 m relief is plenty to stop fog from shining through a hillside
+        const float gx = (p[0] + dx * t) * (1 / 96.f) + 1023.625f, gz = (p[2] + dz * t) * (1 / 96.f) + 1023.625f; const int i = (int)gx, j = (int)gz, x0 = i & 511, x1 = (i + 1) & 511, z0 = j & 511, z1 = (j + 1) & 511; const float fx = gx - i, fz = gz - j, a = G2[TU16(x0, z0, 9)], b = G2[TU16(x1, z0, 9)], e = G2[TU16(x0, z1, 9)], g = G2[TU16(x1, z1, 9)], u = a + (b - a) * fx, v = e + (g - e) * fx;
+        if (wy + t * t * CURV < (u + (v - u) * fz) * HS - HO) break;
+      } const int iy = y < 0 ? 0 : (int)y; if (iy >= CH - 1 || iy > oc) { t += maxf(dt, minf(lim, 130)); fine = 0; continue; }
       const float x = wx * iC - 0.5f, z = wz * iC - 0.5f; const int ix = (int)x, iz = (int)z, mk = nV - 1; const float fx = x - ix, fz = z - iz, fy = y < 0 ? 0 : y - iy, w3 = fx * fz, w1 = fx - w3, w2 = fz - w3, w0 = 1 - fx - w2;
       const u8 *a = V + ((iz & mk) * nV + (ix & mk)) * CH + iy, *b = V + ((iz & mk) * nV + ((ix + 1) & mk)) * CH + iy, *e = V + (((iz + 1) & mk) * nV + (ix & mk)) * CH + iy, *d = V + (((iz + 1) & mk) * nV + ((ix + 1) & mk)) * CH + iy;
       const float v0 = a[0] * w0 + b[0] * w1 + e[0] * w2 + d[0] * w3, v1 = a[1] * w0 + b[1] * w1 + e[1] * w2 + d[1] * w3; float v = (v0 + (v1 - v0) * fy) * 0.00392157f; const float th = thr[iy] + (thr[iy + 1] - thr[iy]) * fy; float de = (v - th) * CGAIN;
@@ -679,6 +830,15 @@ static void trace(Ctx* c, int j, int r) {
   if (T > 0.02f) {
     f4 B = sp(0); float al = 0;
     if (p[F_MWK] > 0 && SL[3] >= 0) { const float* W = PTR(float, I_MWAY); const float E = SL[3], ma = AZ[3] * 128; const int e = (int)E, m0 = (int)ma & 127, m1 = (m0 + 1) & 127; const float h = E - e, mf = ma - (int)ma, u = W[e * 128 + m0] + (W[e * 128 + m1] - W[e * 128 + m0]) * mf, v = W[e * 128 + 128 + m0] + (W[e * 128 + 128 + m1] - W[e * 128 + 128 + m0]) * mf, l = (u + (v - u) * h) * p[F_MWK]; B = (f4){ 0.9f, 0.95f, 1.12f, 0 } * sp(l); }
+    if (p[AU] > 0.01f && dy > 0.02f) {
+      // aurora: six slices through folded curtains, green at the hem, violet at the top
+      const i8* N = PTR(i8, I_WISP); const float t = p[AUT], ih = 1 / (dy + 0.12f), X1 = dx * ih, Z1 = dz * ih; f4 A = sp(0);
+      for (int k = 0; k < 6; k++) {
+        const float h = 1 + k * 0.17f, x = X1 * h * 21 + 1024 + t * 0.32f, z = Z1 * h * 21 + 1024, w = wisp2(N, x * 0.42f + 3 * t * 0.05f, z * 0.42f) * 0.06f, r = wisp2(N, x + w * 1.7f, z * 0.34f + w) * 0.0078f, g = r > 0 ? r : -r, band = maxf(0, 1 - g * 6.2f), ray = 0.55f + 0.0045f * wisp2(N, x * 5.1f + w * 3, z * 0.22f + t * 0.2f), f = k * 0.2f;
+        A += (f4){ 0.05f + 0.5f * f * f, 0.85f * (1 - f) + 0.04f, 0.34f + 0.42f * f, 0 } * sp(band * band * maxf(0, ray) * (1 - 0.72f * f));
+      }
+      B += A * sp(p[AU] * minf(1, dy * 5) * (1 - 0.55f * dy));
+    }
     if (p[CI] > 0.02f && dy > 0.015f && CY < 9300) {
       const float t = (9600 - CY) / dy;
       if (t < 160000) { const u8* R = PTR(u8, I_CIR); const float x = (p[0] + dx * t + p[WX] * 2) * (1 / 150.f) + 65536, y = (p[2] + dz * t) * (1 / 150.f) + 65536; const int ix = (int)x, iy = (int)y; const float fx = x - ix, fy = y - iy, a = R[(iy & 255) << 8 | (ix & 255)], b = R[(iy & 255) << 8 | ((ix + 1) & 255)], d = R[((iy + 1) & 255) << 8 | (ix & 255)], e = R[((iy + 1) & 255) << 8 | ((ix + 1) & 255)];
@@ -686,6 +846,7 @@ static void trace(Ctx* c, int j, int r) {
     }
     C += B * sp(T); T2 = T * (1 - al);
   }
+  if (p[LVG] > 0.002f && op > 0.002f) C += (f4){ 1, 0.24f, 0.05f, 0 } * sp(p[LVG] * q[1] * op * clampf(0.55f - dy, 0, 1)); // molten rock lights the cloud base
   C[3] = T2; PTR(f4, I_GC)[o] = C; PTR(float, I_GZ)[o] = z; PTR(float, I_GM)[o] = q[4];
 }
 /** Can the four corners stand in for everything between them? */
@@ -732,12 +893,18 @@ X(skydilate)(Ctx* c, int a, int b, int lo, int hi) {
 }
 /** Clouds as the sea sees them: 128 azimuths x RN elevations. */
 X(mirror)(Ctx* c, int a, int b) {
-  const float* p = c->F; f4* R = PTR(f4, I_RCL); const float *AZ = PTR(float, I_GAZ), y0 = minf(p[1], 40);
+  const float* p = c->F; f4* R = PTR(f4, I_RCL); const float y0 = minf(p[1], 40);
   for (int j = a; j < b; j++) for (int i = 0; i < RN; i++) {
-    const float t = i * (1.f / (RN - 1)), v = 2 * t * t, sl = v > 1 ? 1 / maxf(0.02f, 2 - v) : maxf(0.008f, v), k = 1 / sqrf(1 + sl * sl), *A = AZ + (((j * c->I[I_GNJ]) >> 7) << 2), dx = A[0] * k, dy = sl * k, dz = -A[1] * k; float q[5]; cloudray(c, y0, dx, dy, dz, 0.05f, q);
+    const float t = i * (1.f / (RN - 1)), v = 2 * t * t, sl = v > 1 ? 1 / maxf(0.02f, 2 - v) : maxf(0.008f, v), k = 1 / sqrf(1 + sl * sl), az = j * (6.28318531f / 128), dx = sinf1(az) * k, dy = sl * k, dz = -sinf1(az + 1.57079633f) * k; float q[5]; cloudray(c, y0, dx, dy, dz, 0.05f, q);
     const float mu = dx * p[LD] + dy * p[LD + 1] + dz * p[LD + 2], g1 = 1.5376f - 1.48f * mu, op = 1 - q[2], f = op > 0.002f ? exp1(q[3] * 3.2e-5f) : 0;
     f4 C = (V3(CC) * sp(q[0] * (0.8f + 0.02488f / (g1 * sqrf(g1)))) + V3(AM) * sp(q[1] * 0.92f) + V3(AG) * sp(0.5f * op)) * sp(f); C[3] = 1 - op * f; R[j * RN + i] = C;
   }
+  // waves smear a reflection sideways too
+  if (a == 0 && b == 128) for (int i = 0; i < RN; i++) { const f4 first = R[i]; f4 prev = R[127 * RN + i]; for (int j = 0; j < 128; j++) { const f4 m = R[j * RN + i], n = j == 127 ? first : R[(j + 1) * RN + i]; R[j * RN + i] = m * sp(0.4f) + (prev + n) * sp(0.3f); prev = m; } }
+}
+/** Lays runs of premultiplied pixels over a picture: n runs of [offset, length], pixels back to back. */
+X(lay)(int* out, const int* runs, int n, const int* px) {
+  for (int i = 0; i < n; i++) { int* o = out + runs[i * 2]; for (int k = 0, e = runs[i * 2 + 1]; k < e; k++, px++) { const int s = *px, t = 256 - ((u32)s >> 24); o[k] = t <= 1 ? s : (s + ((((o[k] & M) * t) >> 8) & M) + ((((o[k] & 0xff00) * t) >> 8) & 0xff00)) | 0xff000000; } }
 }
 
 // ── aircraft, missiles and wreckage ──────────────────────────────────────────
@@ -770,13 +937,14 @@ X(mirror)(Ctx* c, int a, int b) {
 #define J_VOX 28
 #define J_TONE 29
 #define J_LIN 30
-#define F_JB 108
-#define F_JBOX 144
-#define F_JFOC 149
-#define F_JCX 150
-#define F_JCY 151
-#define F_JSUN 152
-enum { JNOZ = 13, JAB = 14, JACC = 16, JDMG = 19, JSUN = 20, JFT = 21, JFA = 24, JGLOW = 30 };
+#define F_JB 124
+#define F_JBOX 172
+#define F_JFOC 177
+#define F_JCX 178
+#define F_JCY 179
+#define F_JSUN 180
+#define F_JLOD 183
+enum { JNOZ = 13, JAB = 14, JACC = 16, JDMG = 19, JSUN = 20, JFT = 21, JFA = 24, JGLOW = 30, JCAN = 36, JRO = 39, JBURN = 40, JF0 = 43, JNX = 46, JNY = 47 };
 #define ENVN 32
 #define VXX 72
 #define VXY 28
@@ -788,10 +956,10 @@ IN float voxel(const u8* V, float x, float y, float z) {
 }
 X(jetxf)(Ctx* c, int nv, int hide, int shade) {
   const f4 *P = PTR(f4, J_POS), *N = PTR(f4, J_NRM), *CM = PTR(f4, J_CM), *RM = PTR(f4, J_RM); f4 *CP = PTR(f4, J_CP), *WN = PTR(f4, J_WN); float *sx = PTR(float, J_SX), *sy = PTR(float, J_SY), *iz = PTR(float, J_IZ), *B = c->F + F_JBOX; const u8 *prt = PTR(u8, J_PRT), *V = PTR(u8, J_VOX);
-  const float foc = c->F[F_JFOC], cx = c->F[F_JCX], cy = c->F[F_JCY], noz = c->F[F_JB + JNOZ], bx = c->F[F_JSUN], by = c->F[F_JSUN + 1], bz = c->F[F_JSUN + 2]; float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, zn = 1e9f;
+  const float foc = c->F[F_JFOC], cx = c->F[F_JCX], cy = c->F[F_JCY], noz = c->F[F_JB + JNOZ], nzx = c->F[F_JB + JNX], nzy = c->F[F_JB + JNY], bx = c->F[F_JSUN], by = c->F[F_JSUN + 1], bz = c->F[F_JSUN + 2]; float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, zn = 1e9f;
   for (int i = 0; i < nv; i++) {
     const int pt = prt[i]; const f4 q = P[i], n = N[i], *m = CM + pt * 4, *r = RM + pt * 3; float X = q[0], Y = q[1];
-    if (q[3] > 0) { const float k = 1 + q[3] * noz, ax = X < 0 ? -0.8f : 0.8f; X = ax + (X - ax) * k; Y = 0.02f + (Y - 0.02f) * k; }
+    if (q[3] > 0) { const float k = 1 + q[3] * noz, ax = X < 0 ? -nzx : nzx; X = ax + (X - ax) * k; Y = nzy + (Y - nzy) * k; }
     const f4 v = m[0] * sp(X) + m[1] * sp(Y) + m[2] * sp(q[2]) + m[3]; f4 w = r[0] * sp(n[0]) + r[1] * sp(n[1]) + r[2] * sp(n[2]); float s = 1;
     if (shade && n[0] * bx + n[1] * by + n[2] * bz > -0.05f) { float d = 0; for (int k = 0; k < 13; k++) { const float t = 0.35f + k * 0.34f; d += voxel(V, X + n[0] * 0.42f + bx * t, Y + n[1] * 0.42f + by * t, q[2] + n[2] * 0.42f + bz * t); } s = exp1(d * 1.6f); }
     w[3] = s; CP[i] = v; WN[i] = w;
@@ -808,7 +976,7 @@ X(jetfill)(Ctx* c, int hide, int X0, int Y0, int w, int h, int S) {
 #else
   for (int i = 0; i < W * H; i++) ib[i] = 0;
 #endif
-  for (int pt = 0; pt < 17; pt++) if (!((hide >> pt) & 1)) for (int t = range[pt * 2], e = t + range[pt * 2 + 1]; t < e; t += 3) {
+  for (int pt = 0; pt < 21; pt++) if (!((hide >> pt) & 1)) for (int t = range[pt * 2], e = t + range[pt * 2 + 1]; t < e; t += 3) {
     const int a = idx[t], b = idx[t + 1], d = idx[t + 2]; if (iz[a] == 0 || iz[b] == 0 || iz[d] == 0) continue;
     const float ax = (sx[a] - X0) * S - 0.5f, bx = (sx[b] - X0) * S - 0.5f, cx = (sx[d] - X0) * S - 0.5f; if ((ax < 0 && bx < 0 && cx < 0) || (ax > W && bx > W && cx > W)) continue;
     const float ay = (sy[a] - Y0) * S - 0.5f, by = (sy[b] - Y0) * S - 0.5f, cy = (sy[d] - Y0) * S - 0.5f, ar = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay); if (ar >= -1e-6f) continue; // screen y points down: front faces are negative
@@ -841,16 +1009,16 @@ static const float RO[7] = { 0.4f, 0.34f, 0.07f, 0.34f, 0.7f, 1, 0.4f }, F0[7] =
 IN float dt3(f4 a, f4 b) { const f4 m = a * b; return m[0] + m[1] + m[2]; }
 /** Sky light and broad reflection at every vertex near the slice; both vary slowly enough to interpolate. */
 X(jetlight)(Ctx* c, int nv, int a0, int a1) {
-  const float *p = c->F, *sx = PTR(float, J_SX), *iz = PTR(float, J_IZ); const f4 *CP = PTR(f4, J_CP), *WN = PTR(f4, J_WN), *N = PTR(f4, J_NRM), *E = PTR(f4, J_ENVB), R = V3(3), U = V3(6), D = V3(9), G = V3(F_JB + JGLOW); f4 *VD = PTR(f4, J_VD), *VS = PTR(f4, J_VS); const u8* mat = PTR(u8, J_MAT);
+  const float *p = c->F, *sx = PTR(float, J_SX), *iz = PTR(float, J_IZ); const f4 *CP = PTR(f4, J_CP), *WN = PTR(f4, J_WN), *N = PTR(f4, J_NRM), *E = PTR(f4, J_ENVB), R = V3(3), U = V3(6), D = V3(9), G = V3(F_JB + JGLOW); f4 *VD = PTR(f4, J_VD), *VS = PTR(f4, J_VS); const u8* mat = PTR(u8, J_MAT); const float ro0 = p[F_JB + JRO], f00 = p[F_JB + JF0];
   for (int i = 0; i < nv; i++) {
     if (iz[i] == 0 || sx[i] < a0 || sx[i] > a1) continue;
     const f4 q = CP[i], n = WN[i]; const float l = 1 / sqrf(dt3(q, q)); const f4 v = (R * sp(q[0]) + U * sp(q[1]) + D * sp(q[2])) * sp(l); const float nv1 = maxf(0.03f, -dt3(n, v)), ao = N[i][3]; const int m = mat[i];
-    const float f1 = 1 - nv1, f2 = f1 * f1, fr = F0[m] + (maxf(1 - RO[m], F0[m]) - F0[m]) * f2 * f2 * f1;
+    const float f1 = 1 - nv1, f2 = f1 * f1, f0 = m ? F0[m] : f00, fr = f0 + (maxf(1 - (m ? RO[m] : ro0), f0) - f0) * f2 * f2 * f1;
     VD[i] = envat(E, 8, n) * sp(ao) + G; VS[i] = envat(E, 8, v + n * sp(2 * nv1)) * sp(fr * (0.25f + 0.75f * ao));
   }
 }
 typedef struct { int t, mat; f4 n0, n1, n2, d0, d1, d2, s0, s1, s2; float x0, y0, ux, uy, kx, ky, za, zb, zc, ua, ub, uc, wa, wb, wc; } Tri;
-typedef struct { const float *sx, *sy, *iz, *uv, *lin, *g; const f4 *WN, *VD, *VS, *E; const u16* idx; const u8 *mats, *tx; int tn, lod; float ab, dmg; f4 L, sun, acc; } JS_;
+typedef struct { const float *sx, *sy, *iz, *uv, *lin, *g; const f4 *WN, *VD, *VS, *E; const u16* idx; const u8 *mats, *tx; int tn, lod; float ab, dmg; f4 L, sun, acc, tz, can, burn; float ro, f0; } JS_;
 static __attribute__((noinline)) void trisetup(const JS_* J, Tri* T, int t) {
   T->t = t; const int a = J->idx[t], b = J->idx[t + 1], d = J->idx[t + 2], tn = J->tn; const float x0 = J->sx[a], y0 = J->sy[a], x1 = J->sx[b] - x0, y1 = J->sy[b] - y0, x2 = J->sx[d] - x0, y2 = J->sy[d] - y0, i = 1 / (x1 * y2 - x2 * y1), *uv = J->uv;
   T->x0 = x0; T->y0 = y0; T->ux = y2 * i; T->uy = -x2 * i; T->kx = -y1 * i; T->ky = x1 * i; T->za = J->iz[a]; T->zb = J->iz[b]; T->zc = J->iz[d]; T->mat = J->mats[a]; T->n0 = J->WN[a]; T->n1 = J->WN[b]; T->n2 = J->WN[d]; T->d0 = J->VD[a]; T->d1 = J->VD[b]; T->d2 = J->VD[d]; T->s0 = J->VS[a]; T->s1 = J->VS[b]; T->s2 = J->VS[d];
@@ -872,18 +1040,20 @@ IN f4 paint(const JS_* J, const Tri* T, f4 w, float* wear, float* zv) {
 IN void light(const JS_* J, const Tri* T, f4 w, f4 v, float wear, float zv, f4* dif, f4* spec) {
   const f4 w0 = sp(w[0]), w1 = sp(w[1]), w2 = sp(w[2]); f4 N = T->n0 * w0 + T->n1 * w1 + T->n2 * w2; const float shd = N[3]; N *= sp(1 / sqrf(dt3(N, N) + 1e-9f)); const int mat = T->mat;
   const float vn = maxf(0.03f, -dt3(N, v)), ndl = dt3(N, J->L); f4 D = T->d0 * w0 + T->d1 * w1 + T->d2 * w2, C;
-  if (mat == 2) { const float f1 = 1 - vn, f2 = f1 * f1; C = envat(J->E, ENVN, v + N * sp(2 * vn)) * (f4){ 1.25f, 0.92f, 0.42f, 0 } * sp(0.5f + 0.41f * f2 * f2 * f1); } // the canopy is a gold mirror
+  if (mat == 2) { const float f1 = 1 - vn, f2 = f1 * f1; C = envat(J->E, ENVN, v + N * sp(2 * vn)) * J->can * sp(0.5f + 0.41f * f2 * f2 * f1); } // the canopy is a tinted mirror
   else C = T->s0 * w0 + T->s1 * w1 + T->s2 * w2;
   if (ndl > 0 && shd > 0.02f) {
     const f4 H = J->L - v; const float hl = 1 / sqrf(dt3(H, H)), nh = dt3(N, H) * hl; const f4 S = J->sun * sp(shd); D += S * sp(ndl);
-    if (nh > 0.5f) { const float ro = clampf(RO[mat] + wear, 0.06f, 1), f0 = F0[mat], vh = 1 + dt3(v, H) * hl, v2 = vh * vh, r2 = ro * ro, a2 = r2 * r2, dd = nh * nh * (a2 - 1) + 1, k2 = (ro + 1) * (ro + 1) * 0.125f, q = minf(14, (a2 * (f0 + (1 - f0) * v2 * v2 * vh) * 0.25f * ndl) / (dd * dd * (ndl * (1 - k2) + k2) * (vn * (1 - k2) + k2))); C += S * (mat == 2 ? (f4){ 1.2f, 0.95f, 0.55f, 0 } : (f4){ 1, 1, 1, 0 }) * sp(q); }
+    if (nh > 0.5f) { const float ro = clampf((mat ? RO[mat] : J->ro) + wear, 0.06f, 1), f0 = mat ? F0[mat] : J->f0, vh = 1 + dt3(v, H) * hl, v2 = vh * vh, r2 = ro * ro, a2 = r2 * r2, dd = nh * nh * (a2 - 1) + 1, k2 = (ro + 1) * (ro + 1) * 0.125f, q = minf(14, (a2 * (f0 + (1 - f0) * v2 * v2 * vh) * 0.25f * ndl) / (dd * dd * (ndl * (1 - k2) + k2) * (vn * (1 - k2) + k2))); C += S * (mat == 2 ? J->can * sp(0.8f) + sp(0.2f) : sp(1)) * sp(q); }
+    // brushed skin stretches the highlight across the grain
+    if (mat == 0 || mat == 3) { const float th = dt3(J->tz, H) * hl, a = maxf(0, 1 - th * th), a2 = a * a, a4 = a2 * a2, a16 = a4 * a4 * a4 * a4; C += S * sp(a16 * a16 * (mat ? 0.2f : 0.03f + J->f0 * 0.35f) * minf(1, ndl * 2)); }
   }
-  if (J->ab > 0.02f) { if (zv > 0.5f && mat <= 1) C += (f4){ 1.6f, 0.7f, 0.3f, 0 } * sp(J->ab * minf(1, (zv - 0.5f) * 8) * 0.14f * (1.2f - absf(N[1]))); if (mat == 3) C += (f4){ 0.5f, 0.14f, 0.03f, 0 } * sp(J->ab); }
+  if (J->ab > 0.02f) { if (zv > 0.5f && mat <= 1) C += J->burn * sp(1.6f * J->ab * minf(1, (zv - 0.5f) * 8) * 0.14f * (1.2f - absf(N[1]))); if (mat == 3) C += (J->burn * sp(0.3f) + (f4){ 0.2f, 0.05f, 0.01f, 0 }) * sp(J->ab); }
   *dif = D; *spec = C;
 }
 X(jetshade)(Ctx* c, int VW, int VH, int X0, int Y0, int w, int h, int S, int AW, int ax, int ay) {
-  const float *p = c->F, *g = p + F_JB, foc = p[F_JFOC], ifo = 1 / foc, zn = p[F_JBOX + 4]; const u32* ib = PTR(u32, J_IB); const u8 *key = PTR(u8, J_KEY), *T8 = PTR(u8, J_TONE); int lod = log2i(maxf(1, 36.571f * zn * ifo * 1.35f)); if (lod > 5) lod = 5;
-  const JS_ J = { PTR(float, J_SX), PTR(float, J_SY), PTR(float, J_IZ), PTR(float, J_UV), PTR(float, J_LIN), g, PTR(f4, J_WN), PTR(f4, J_VD), PTR(f4, J_VS), PTR(f4, J_ENV), PTR(u16, J_IDX), PTR(u8, J_MAT), PTR(u8, J_TEX + lod), 1024 >> lod, lod, g[JAB], g[JDMG], V3(LD), V3(LC) * sp(g[JSUN]), V3(F_JB + JACC) };
+  const float *p = c->F, *g = p + F_JB, foc = p[F_JFOC], ifo = 1 / foc, zn = p[F_JBOX + 4]; const u32* ib = PTR(u32, J_IB); const u8 *key = PTR(u8, J_KEY), *pad_ = 0; const u16* T8 = PTR(u16, J_TONE); (void)pad_; int lod = log2i(maxf(1, 36.571f * zn * ifo * 1.35f)); if (lod > 5) lod = 5; if (lod < (int)p[F_JLOD]) lod = (int)p[F_JLOD];
+  const JS_ J = { PTR(float, J_SX), PTR(float, J_SY), PTR(float, J_IZ), PTR(float, J_UV), PTR(float, J_LIN), g, PTR(f4, J_WN), PTR(f4, J_VD), PTR(f4, J_VS), PTR(f4, J_ENV), PTR(u16, J_IDX), PTR(u8, J_MAT), PTR(u8, J_TEX + lod), 1024 >> lod, lod, g[JAB], g[JDMG], V3(LD), V3(LC) * sp(g[JSUN]), V3(F_JB + JACC), PTR(f4, J_RM)[2], V3(F_JB + JCAN), V3(F_JB + JBURN), g[JRO], g[JF0] };
   const f4 tr = V3(F_JB + JFT), fa = V3(F_JB + JFA), R3 = V3(3), U3 = V3(6), D3 = V3(9); const int W = w * S, B = S == 2 ? 2 : 1; Tri T; T.t = -1;
 #define RAY(qx, qy) ({ const float xx = ((qx) - VW * 0.5f) * ifo, yy = (VH * 0.5f - (qy)) * ifo; (D3 + U3 * sp(yy) + R3 * sp(xx)) * sp(1 / sqrf(1 + xx * xx + yy * yy)); })
 #define TRI(id) { const int t_ = ((id) & 0xffff) * 3 - 3; if (t_ != T.t) trisetup(&J, &T, t_); }
@@ -898,7 +1068,7 @@ X(jetshade)(Ctx* c, int VW, int VH, int X0, int Y0, int w, int h, int S, int AW,
         const int mt = k0 & 7;
         if (same && mt != 2 && mt != 5) {
           TRI(r2[2]); const float qx = X0 + x + 1, qy = Y0 + y + 1; const f4 v = RAY(qx, qy), wm = bary(&T, qx, qy, 1); f4 D, C; float wear = 0, zv = 0; const f4 A0 = paint(&J, &T, wm, &wear, &zv); light(&J, &T, wm, v, wear, zv, &D, &C);
-          for (int i = 0; i < 4; i++) { const int dx = i & 1, dy = i >> 1; float u1, u2; const f4 A = mt == 0 ? paint(&J, &T, bary(&T, qx - 0.5f + dx, qy - 0.5f + dy, 0), &u1, &u2) : A0; o[x + dx + dy * AW] = tone(T8, (A * D + C) * tr + fa) | 0xff000000; }
+          for (int i = 0; i < 4; i++) { const int dx = i & 1, dy = i >> 1; float u1, u2; const f4 A = mt == 0 ? paint(&J, &T, bary(&T, qx - 0.5f + dx, qy - 0.5f + dy, 0), &u1, &u2) : A0; o[x + dx + dy * AW] = tone(T8, (A * D + C) * tr + fa, 128) | 0xff000000; }
           continue;
         }
       }
@@ -911,10 +1081,10 @@ X(jetshade)(Ctx* c, int VW, int VH, int X0, int Y0, int w, int h, int S, int AW,
         if (!n) { *O = 0; continue; }
         const float qx = X0 + px + 0.5f, qy = Y0 + py + 0.5f; const f4 v = RAY(qx, qy); f4 sum = sp(0); int tot = 0;
         for (int k = 0; k < n; k++) {
-          tot += wt[k]; TRI(id[k]); if (T.mat == 5) { sum += (f4){ 1.5f, 0.72f, 0.38f, 0 } * sp((0.03f + J.ab * 5) * wt[k]); continue; }
+          tot += wt[k]; TRI(id[k]); if (T.mat == 5) { sum += (J.burn * sp(1.2f) + (f4){ 0.3f, 0.12f, 0.05f, 0 }) * sp((0.03f + J.ab * 5) * wt[k]); continue; }
           float wear = 0, zv = 0; f4 D, C; const f4 b = bary(&T, qx, qy, 1), A = paint(&J, &T, b, &wear, &zv); light(&J, &T, b, v, wear, zv, &D, &C); sum += (A * D + C) * sp(wt[k]);
         }
-        *O = tone(T8, sum * sp(1.f / tot) * tr + fa) | ((S == 2 ? mini(255, tot * 64) : 255) << 24);
+        *O = tone(T8, sum * sp(1.f / tot) * tr + fa, 128) | ((S == 2 ? mini(255, tot * 64) : 255) << 24);
       }
     }
   }

@@ -6,7 +6,7 @@ import { TONE } from "./cpuCore";
 import { P, type Env } from "./env";
 import { F, fireRamp, LS, MAXL, MAXP, MAXR, MAXS, PS, PT, RS, SS, TL } from "./fx";
 import { clamp, mulberry, qrot, smooth, wrapD } from "./math";
-import { RF, type Painter } from "./painter";
+import type { Painter, Sprite } from "./painter";
 import { Proj } from "./proj";
 import { BS, DS, FS, KIND, MF, MJ, MS, NB, ND, NF, NM, ST, type Sim } from "./sim";
 
@@ -42,7 +42,7 @@ export class Scene {
   private col = [0, 0, 0];
   private v = new Float64Array(12);
   private ramp: Cv[] = [];
-  private white = "#fff";
+  private tone: [number, number, number] = [255, 255, 255]; private vapour = new Tint(this.art.ribbon);
   private drops = new Float32Array(300 * 3);
   private beads = new Float32Array(44 * 4);
   private op = "";
@@ -63,12 +63,12 @@ export class Scene {
       const c = q.c, b = q.b, k = q.z / q.foc, x = (q.sx - q.cx) * k, y = (q.cy - q.sy) * k;
       return S.sim.clear(c[0], c[1], c[2], (b[6] * q.z + b[0] * x + b[3] * y) * 0.97, (b[7] * q.z + b[1] * x + b[4] * y) * 0.97, (b[8] * q.z + b[2] * x + b[5] * y) * 0.97) ? 1 : 0;
     }
-    const w = S.painter, i = clamp(((q.sx / S.VW) * w.GW) | 0, 0, w.GW - 1), j = clamp(((q.sy / S.VH) * w.GH) | 0, 0, w.GH - 1), k = j * w.GW + i;
-    let a = (w.occD[k] - hd) / (size + hd * 0.012 + 3) + 0.75;
+    const w = S.painter.viewer!; w.probe(q.sx, q.sy);
+    let a = (w.dist - hd) / (size + hd * 0.012 + 3) + 0.75;
     if (a <= 0) return 0;
     if (a > 1) a = 1;
-    const cd = w.occC[k];
-    if (cd < hd) { const T = w.occT[k]; a *= T + (1 - T) * clamp(1 - (hd - cd) / (260 + cd * 0.1), 0, 1); }
+    const cd = w.cloud;
+    if (cd < hd) { const T = w.T; a *= T + (1 - T) * clamp(1 - (hd - cd) / (260 + cd * 0.1), 0, 1); }
     return a;
   }
 
@@ -117,7 +117,7 @@ export class Scene {
     this.fs = p[P.FM] * Math.exp(-y / 1700) + p[P.MI] * Math.exp(-y / p[P.MH]) + 9e-6 * Math.exp(-y / 8000);
     if (env.sky) { skySample(env.sky.lut, Math.atan2(p[9], -p[11]) - p[P.SZ], 0.02, this.fc); for (let k = 0; k < 3; k++) this.fc[k] *= p[P.EX] * p[P.FG + k]; }
     for (let k = 0; k < 3; k++) this.lr[k] = p[P.LC + k] * 0.52 * (1 - p[P.OC] * 0.8) + p[P.AM + k] * 0.8;
-    const wc = this.lit(0.93, 0.95, 1, 0, 1); this.white = `rgb(${wc[0]},${wc[1]},${wc[2]})`;
+    const wc = this.lit(0.93, 0.95, 1, 0, 1); this.tone = [wc[0], wc[1], wc[2]];
 
     this.mode("source-over");
     this.decals();
@@ -129,7 +129,7 @@ export class Scene {
       if (d[o + F.LIFE] <= 0 || d[o + F.TYPE] === PT.SPARK) continue;
       if (q.pt(d[o], d[o + 1], d[o + 2]) && q.z > 1.2) this.push(K.PART, i, q.z);
     }
-    for (let i = 0; i < S.painter.nr; i++) this.push(K.JET, i, S.painter.rects[i * RF + 8]);
+    for (let i = 0; i < S.painter.list.length; i++) this.push(K.JET, i, S.painter.list[i].z);
     for (let i = own; i < MJ; i++) {
       const s = sim.st[i];
       if (s === ST.OFF || s === ST.DEAD || !q.pt(sim.rpos[i * 3], sim.rpos[i * 3 + 1], sim.rpos[i * 3 + 2])) continue;
@@ -150,7 +150,7 @@ export class Scene {
       const r = this.ref[i];
       switch (this.kind[i]) {
         case K.PART: this.particle(r); break;
-        case K.JET: this.jet(r); break;
+        case K.JET: this.jet(S.painter.list[r]); break;
         case K.PLUME: this.plume(r); break;
         case K.TRAIL: this.trail(r); break;
         case K.RING: this.ring(r); break;
@@ -168,15 +168,15 @@ export class Scene {
     c.globalAlpha = 1; c.globalCompositeOperation = "source-over";
   }
 
-  private jet(i: number): void {
-    const { painter: w, VW, VH } = this.S, R = w.rects, o = i * RF, x = R[o + 6], y = R[o + 7], ww = R[o + 4], h = R[o + 5], q = this.proj, tag = R[o];
-    q.sx = clamp(x + ww / 2, 0, VW - 1); q.sy = clamp(y + h / 2, 0, VH - 1); q.z = R[o + 8];
+  private jet(s: Sprite): void {
+    const { VW, VH } = this.S, m = s.m, q = this.proj, x = m[0] * s.w * 0.5 + m[2] * s.h * 0.5 + m[4], y = m[1] * s.w * 0.5 + m[3] * s.h * 0.5 + m[5];
+    q.sx = clamp(x, 0, VW - 1); q.sy = clamp(y, 0, VH - 1); q.z = s.z;
     const X = ((q.sx - q.cx) * q.z) / q.foc, Y = ((q.cy - q.sy) * q.z) / q.foc, b = q.b;
     q.hd = Math.hypot(b[6] * q.z + b[0] * X + b[3] * Y, b[8] * q.z + b[2] * X + b[5] * Y);
-    const a = tag === 0 || q.z < 60 ? 1 : this.occ(14);
+    const a = s.tag === 0 || q.z < 60 ? 1 : this.occ(14);
     if (a < 0.02) return;
-    this.mode("source-over"); this.c.setTransform(1, 0, 0, 1, 0, 0); this.c.globalAlpha = a;
-    this.c.drawImage(w.atlas[R[o + 1]], R[o + 2], R[o + 3], ww, h, x, y, ww, h);
+    this.mode("source-over"); this.c.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]); this.c.globalAlpha = a;
+    this.c.drawImage(s.art, 0, 0);
   }
 
   private particle(i: number): void {
@@ -242,18 +242,16 @@ export class Scene {
     qrot(sim.rq, j * 4, id & 1 ? 6.7 : -6.7, 0, 4.4, v, 9);
     if (!q.pt(sim.rpos[j * 3] + v[9], sim.rpos[j * 3 + 1] + v[10], sim.rpos[j * 3 + 2] + v[11])) return;
     const o = this.occ(4); if (o < 0.04) return;
-    this.mode("source-over"); c.setTransform(1, 0, 0, 1, 0, 0); c.strokeStyle = this.white; c.lineCap = "round"; c.lineJoin = "round";
-    let px = q.sx, py = q.sy, s = 0;
+    // soft textured segments: they stay smooth however close the camera flies past
+    this.mode("source-over"); const tex = this.vapour.get(...this.tone), dp = this.S.dpr; let px = q.sx, py = q.sy, pz = q.z;
     for (let k = 0; k < TL - 3; k += 3) {
-      c.beginPath(); c.moveTo(px, py);
-      let ok = true;
-      for (let n = 0; n < 3; n++) { const r = b + ((h - k - n + TL * 2) % TL) * 4; s = T[r + 3]; if ((T[r] === 0 && T[r + 2] === 0) || !q.pt(T[r], T[r + 1], T[r + 2])) { ok = false; break; } c.lineTo(q.sx, q.sy); px = q.sx; py = q.sy; }
-      if (!ok) break;
-      const al = s * o * 0.62 * (1 - k / TL) ** 1.4;
-      if (al < 0.01) continue;
-      const w = ((0.1 + k * 0.022) * q.foc) / q.z;
-      c.globalAlpha = al * 0.4; c.lineWidth = Math.max(1.6, w * 2.4); c.stroke();
-      c.globalAlpha = al; c.lineWidth = Math.max(0.8, w); c.stroke();
+      const r = b + ((h - k - 2 + TL * 2) % TL) * 4, s = T[r + 3]; if ((T[r] === 0 && T[r + 2] === 0) || !q.pt(T[r], T[r + 1], T[r + 2])) break;
+      const x = q.sx, y = q.sy, z = q.z, near = Math.min(z, pz), al = s * o * 0.6 * (1 - k / TL) ** 1.4 * smooth(7, 26, near), dx = x - px, dy = y - py, l = Math.hypot(dx, dy);
+      if (al > 0.01 && l > 0.5 && l < 4000) {
+        const w = clamp(((0.24 + k * 0.05) * q.foc) / near, 2.4 * dp, 46 * dp), nx = (-dy / l) * (w / 32), ny = (dx / l) * (w / 32), e = 0.12;
+        c.setTransform((dx * (1 + e * 2)) / 32, (dy * (1 + e * 2)) / 32, nx, ny, px - dx * e - nx * 16, py - dy * e - ny * 16); c.globalAlpha = al; c.drawImage(tex, 0, 0);
+      }
+      px = x; py = y; pz = z;
     }
   }
 

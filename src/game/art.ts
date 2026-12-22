@@ -57,6 +57,8 @@ export class Art {
   readonly smoke = puffs(11, 17, false);
   readonly fire = puffs(29, 24, true);
   readonly glow = paint(128, 128, (u, v, o) => { const r = Math.hypot(u * 2 - 1, v * 2 - 1); o[3] = (0.42 * ga(r, 0.36) + 0.58 * ga(r, 0.13)) * smooth(1, 0.62, r); });
+  /** A length of vapour trail: soft across, open at the ends. */
+  readonly ribbon = paint(32, 32, (u, v, o) => { const y = Math.abs(v * 2 - 1); o[3] = ga(y, 0.42) * smooth(1, 0.7, y) * smooth(0, 0.14, u) * smooth(1, 0.86, u); });
   /** Four-point diffraction star. */
   readonly glint = paint(128, 128, (u, v, o) => { const x = Math.abs(u * 2 - 1), y = Math.abs(v * 2 - 1), e = smooth(1, 0.3, Math.max(x, y)); o[3] = (ga(x, 0.018) * Math.exp(-y * 5) + ga(y, 0.018) * Math.exp(-x * 5) + ga(Math.hypot(x, y), 0.09)) * e; });
   /** Burner plume, nozzle at u = 0, with Mach diamonds. */

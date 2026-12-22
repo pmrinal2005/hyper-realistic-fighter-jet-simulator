@@ -4,7 +4,7 @@ import { clamp, smooth } from "./math";
 
 /** Articulated / detachable parts. */
 export const PART = { BODY: 0, STAB_L: 1, STAB_R: 2, FLAP_L: 3, FLAP_R: 4, RUD_L: 5, RUD_R: 6, NOZZLE: 7, WING_L: 8, WING_R: 9, FIN_L: 10, FIN_R: 11, CANOPY: 12, MSL: 13 } as const;
-export const PARTS = 17; // 13..16 are the four rail missiles
+export const PARTS = 21; // 13..20 are rail missiles
 /** Materials. */
 export const MAT = { SKIN: 0, RADOME: 1, GLASS: 2, METAL: 3, INTAKE: 4, GLOW: 5, WHITE: 6 } as const;
 
@@ -22,7 +22,7 @@ export interface Mesh {
 
 /** Hinge axis and pivot of each moving surface: px,py,pz, ax,ay,az. */
 const CANT = 0.47, SC = Math.sin(CANT), CC = Math.cos(CANT);
-export const HINGE: Record<number, number[]> = {
+const BASE_HINGE: Record<number, number[]> = {
   [PART.STAB_L]: [-1.5, 0.08, 7.0, 1, 0, 0],
   [PART.STAB_R]: [1.5, 0.08, 7.0, 1, 0, 0],
   [PART.FLAP_L]: [-4, 0.02, 3.72, 0.975, 0, 0.22],
@@ -30,6 +30,8 @@ export const HINGE: Record<number, number[]> = {
   [PART.RUD_L]: [-1.62, 0.6, 5.75, -SC, CC, 0.2],
   [PART.RUD_R]: [1.62, 0.6, 5.75, SC, CC, 0.2],
 };
+/** Hinges by airframe. */
+export const HINGE: Record<number, number[]>[] = [BASE_HINGE];
 /** Rail positions for the four missiles. */
 export const RAILS = [[-3.1, -0.42, 1.7], [3.1, -0.42, 1.7], [-4.5, -0.34, 2.5], [4.5, -0.34, 2.5]];
 export const NOZZLE_X = 0.8, NOZZLE_Y = 0.02, NOZZLE_Z = 8.15;
@@ -116,7 +118,8 @@ const FUS = [
   [7.5, 1.5, 0.44, -0.42, 0.02, 0.66, 0.84],
 ];
 
-export function buildJet(lod: number): Mesh {
+export function buildJet(type: number, lod: number): Mesh {
+  void type;
   const B = new Builder(), q = lod ? 0.5 : 1, S = (n: number) => Math.max(2, Math.round(n * q)), o = [0, 0, 0, 0, 0, 0];
   const up = (): V3 => [0, 1, 0], dn = (): V3 => [0, -1, 0];
 

@@ -1,7 +1,8 @@
 // Time of day, weather and exposure. Fills the flat parameter block consumed by
 // the CPU core and by the WebGL uniforms.
 import { Atmosphere, SA, SE, skyAmbient } from "./atmosphere";
-import { BIOME_HUM, CL, DAY_SECONDS, WEATHERS, WEATHER_SECONDS, WORLD, type WeatherDef } from "./config";
+import { BF, blend, CLW, NB } from "./biomes";
+import { CL, DAY_SECONDS, WEATHERS, WEATHER_SECONDS, WORLD, type WeatherDef } from "./config";
 import { clamp, DEG, ease, smooth, wrapW } from "./math";
 
 /** Offsets into the frame parameter block. */
@@ -14,7 +15,9 @@ export const P = {
   /** Sharpening strength, 0..1. */
   SH: 106,
   /** 1 when the camera is over water. */
-  OW: 107, SIZE: 108,
+  OW: 107,
+  /** Colour saturation, aurora strength and its clock, molten glow on the cloud base. */
+  SAT: 108, AU: 109, AUT: 110, LVG: 111, SIZE: 112,
 } as const;
 
 export interface SkyPack {
@@ -75,7 +78,7 @@ export class Env {
   flashPos = [0, 6000, 0];
   windX = 0;
   windZ = 0;
-  biome = new Float32Array(8);
+  biome = new Float32Array(NB);
   temp = 0.5;
   /** 0..1 blend of the camera being inside dense cloud. */
   inCloud = 0;
@@ -105,15 +108,15 @@ export class Env {
   /** Sample climate at a position into biome[], temp and humidity. */
   locate(climate: Uint8Array, x: number, z: number): void {
     const u = (wrapW(x) / WORLD) * CL, v = (wrapW(z) / WORLD) * CL, i = u | 0, j = v | 0, fu = u - i, fv = v - j, m = CL - 1;
-    const a = ((j & m) * CL + (i & m)) * 10, b = ((j & m) * CL + ((i + 1) & m)) * 10, c = (((j + 1) & m) * CL + (i & m)) * 10, d = (((j + 1) & m) * CL + ((i + 1) & m)) * 10;
-    let h = 0, s = 0;
-    for (let k = 0; k < 8; k++) {
+    const a = ((j & m) * CL + (i & m)) * CLW, b = ((j & m) * CL + ((i + 1) & m)) * CLW, c = (((j + 1) & m) * CL + (i & m)) * CLW, d = (((j + 1) & m) * CL + ((i + 1) & m)) * CLW;
+    let s = 0;
+    for (let k = 0; k < NB; k++) {
       const w = (climate[a + k] * (1 - fu) + climate[b + k] * fu) * (1 - fv) + (climate[c + k] * (1 - fu) + climate[d + k] * fu) * fv;
       this.biome[k] = w; s += w;
     }
-    for (let k = 0; k < 8; k++) { this.biome[k] /= s || 1; h += this.biome[k] * BIOME_HUM[k]; }
-    this.humidity = clamp(h + this.w.rain * 0.4 + this.w.mist * 0.25, 0, 1);
-    this.temp = ((climate[a + 8] * (1 - fu) + climate[b + 8] * fu) * (1 - fv) + (climate[c + 8] * (1 - fu) + climate[d + 8] * fu) * fv) / 255;
+    for (let k = 0; k < NB; k++) this.biome[k] /= s || 1;
+    this.humidity = clamp(blend(this.biome, BF.HUM) + this.w.rain * 0.4 + this.w.mist * 0.25, 0, 1);
+    this.temp = ((climate[a + NB] * (1 - fu) + climate[b + NB] * fu) * (1 - fv) + (climate[c + NB] * (1 - fu) + climate[d + NB] * fu) * fv) / 255;
   }
 
   /** Mie multiplier requested for the sky table. */
@@ -144,11 +147,12 @@ export class Env {
       p[P.FP + k] = this.flashPos[k];
     }
     // light bounced off bright ground fills the shadows: strongest over snow, then sand
-    const bounce = 0.4 + 1.9 * this.biome[1] + 0.7 * this.biome[2];
-    for (let k = 0; k < 3; k++) p[P.AM + k] += p[P.AG + k] * bounce;
+    const bm = this.biome, bounce = blend(bm, BF.BOUNCE), day = smooth(-2 * DEG, 14 * DEG, sun.el) * (1 - oc);
+    // clear daylight: a warm key against a cobalt fill, so shaded valleys glow instead of going grey
+    for (let k = 0; k < 3; k++) { p[P.AM + k] = p[P.AM + k] * (1 + [-0.1, 0, 0.13][k] * day) + p[P.AG + k] * bounce; p[P.LC + k] *= 1 + [0.09, 0.02, -0.05][k] * (1 - over); p[P.FG + k] *= 1 + (blend(bm, BF.HR + k) - 1) * 0.9; }
     const hz = w.haze * (0.6 + this.humidity * 0.8);
     p[P.FR] = 5.2e-6; p[P.FR + 1] = 11.5e-6; p[P.FR + 2] = 25e-6;
-    p[P.FM] = 9e-6 * hz; p[P.MI] = 4.2e-4 * w.mist + 0.6e-4 * w.rain + 1.1e-4 * w.snow; p[P.MH] = 230 + 420 * (w.rain + w.snow);
+    p[P.FM] = 9e-6 * hz; const vm = blend(bm, BF.MIST) * (1 - 0.6 * Math.min(1, w.wind / 14)), wm = 4.2e-4 * w.mist + 0.6e-4 * w.rain + 1.1e-4 * w.snow; p[P.MI] = wm + vm; p[P.MH] = (wm * (230 + 420 * (w.rain + w.snow)) + vm * blend(bm, BF.MISTH)) / (wm + vm + 1e-12) || 230;
     p[P.EX] = ex; p[P.TM] = this.clock; p[P.NI] = smooth(1.5 * DEG, -7 * DEG, sun.el);
     p[P.WE] = w.wet; p[P.WI] = clamp(w.wind / 18, 0.1, 1);
     p[P.CB] = w.base; p[P.CT] = w.top; p[P.CV] = w.cover; p[P.CD] = 0.0125 * w.dens; p[P.WX] = this.windX; p[P.WZ] = this.windZ;
@@ -156,9 +160,10 @@ export class Env {
     const moon = sun.useMoon, dk = moon ? 5.5 : 70;
     for (let k = 0; k < 3; k++) { p[P.DV + k] = dir[k]; p[P.DC + k] = s.sun[k] * ex * dk; }
     p[P.MN] = moon ? 1 : 0; p[P.SA] = ((this.tod + this.clock * 0.0002) * 15 * DEG) % (Math.PI * 2); p[P.OC] = oc;
-    p[P.HH] = (this.biome[2] + this.biome[5] * 0.45 + this.biome[3] * 0.4) * smooth(12 * DEG, 40 * DEG, sun.el) * (1 - over) * 1.1;
+    p[P.HH] = blend(bm, BF.SHIM) * smooth(12 * DEG, 40 * DEG, sun.el) * (1 - over) * 1.1;
     p[P.EM] = p[P.NI] > 0.03 || this.biome[6] > 0.01 ? 1 : 0;
-    const tr = this.biome[4], as = this.biome[6], tp = this.biome[0];
-    p[P.DP] = 0.0035 + tp * 0.004; p[P.DP + 1] = 0.017 + tr * 0.02 + tp * 0.006 - as * 0.007; p[P.DP + 2] = 0.03 + tr * 0.026 - tp * 0.006 - as * 0.012;
+    const gl = blend(bm, BF.GLOW); p[P.SAT] = 1.2 - 0.1 * over; p[P.AU] = blend(bm, BF.AUR) * smooth(-5 * DEG, -11 * DEG, sun.el) * Math.min(3, ex * 0.24) * 0.5; p[P.AUT] = this.clock; p[P.LVG] = gl * (0.03 + 0.22 * p[P.NI]) * smooth(9000, 1500, camY);
+    // sea colour below the camera, for reflections on aircraft bellies
+    for (let k = 0; k < 3; k++) p[P.DP + k] = blend(bm, BF.SR + k);
   }
 }

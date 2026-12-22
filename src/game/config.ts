@@ -5,7 +5,7 @@
 //   Empty string ........ use the relay hosted next to the page, if there is one
 // Override at runtime with ?ws=wss://host (or ?ws=ws://localhost:8787 for tests).
 // ─────────────────────────────────────────────────────────────────────────────
-export const MULTIPLAYER_ENDPOINT = process.env.NEXT_PUBLIC_PATROL_WS || "";
+export const MULTIPLAYER_ENDPOINT = import.meta.env.VITE_PATROL_WS ?? "";
 
 /** World tile edge in metres. The world wraps seamlessly on both axes. */
 export const WORLD = 49152;
@@ -18,33 +18,6 @@ export const CL = 256;
 /** Heights are stored as uint16: metres = v * H_SCALE - H_OFF. */
 export const H_OFF = 420;
 export const H_SCALE = 0.0625;
-
-export const BIOMES = [
-  "Temperate Forest",
-  "Arctic Alpine",
-  "Erg Desert",
-  "Red-Rock Badlands",
-  "Tropical Archipelago",
-  "Savanna Highlands",
-  "Volcanic Ashlands",
-  "Ocean Fjords",
-] as const;
-
-/** Offset in deg C from the standard atmosphere at sea level, per biome. */
-export const BIOME_ISA = [0, -27, 24, 15, 13, 14, 1, -7];
-/** Relative humidity per biome: drives vapour, haze and contrails. */
-export const BIOME_HUM = [0.55, 0.42, 0.08, 0.16, 0.95, 0.35, 0.36, 0.78];
-/** Dust / snow / ash colour kicked up by low passes and impacts (linear RGB). */
-export const BIOME_DUST = [
-  [0.3, 0.25, 0.17],
-  [0.88, 0.92, 0.98],
-  [0.74, 0.55, 0.34],
-  [0.6, 0.29, 0.16],
-  [0.4, 0.35, 0.24],
-  [0.56, 0.43, 0.24],
-  [0.13, 0.12, 0.12],
-  [0.46, 0.46, 0.44],
-];
 
 export interface WeatherDef {
   name: string;

@@ -1,8 +1,8 @@
-"use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Engine, Settings, Ui } from "@/game/engine";
-import { BIOMES, TIMES, WEATHERS } from "@/game/config";
+import { BIOME } from "@/game/biomes";
+import { TIMES, WEATHERS } from "@/game/config";
 
 const SKILLS = ["Rookie", "Veteran", "Ace"];
 const HINTS: [string, string][] = [["Mouse", "steer"], ["Click", "roll"], ["Hold / Shift", "burner"], ["Right-click / F", "missile"], ["C / Middle", "gun"], ["X", "flares"], ["B", "airbrake"], ["Space", "view"], ["M", "map"], ["Tab", "roster"], ["Esc", "pause"]];
@@ -25,7 +25,7 @@ function Seg({ label, value, options, onChange }: { label: string; value: number
     </div>
   );
 }
-const regionOpts = BIOMES.map((t, v) => ({ v, t }));
+const regionOpts = BIOME.map((b, v) => ({ v, t: b.name }));
 const weatherOpts = [...WEATHERS.map((w, v) => ({ v, t: w.name })), { v: -1, t: "Auto-cycle" }];
 const timeOpts = [...TIMES.map((w, v) => ({ v, t: w.name })), { v: -1, t: "Auto-cycle" }];
 const botOpts = Array.from({ length: 9 }, (_, v) => ({ v, t: v ? String(v) : "None (free flight)" }));
@@ -179,7 +179,7 @@ function Shell({ eng }: { eng: Engine }) {
 }
 
 export default function Game() {
-  const root = useRef<HTMLDivElement>(null), world = useRef<HTMLCanvasElement>(null), gl = useRef<HTMLCanvasElement>(null), view = useRef<HTMLCanvasElement>(null), panel = useRef<HTMLCanvasElement>(null), map = useRef<HTMLCanvasElement>(null);
+  const root = useRef<HTMLDivElement>(null), gl = useRef<HTMLCanvasElement>(null), view = useRef<HTMLCanvasElement>(null), panel = useRef<HTMLCanvasElement>(null), map = useRef<HTMLCanvasElement>(null);
   const [eng, setEng] = useState<Engine | null>(null);
   useEffect(() => {
     let dead = false, made: Engine | null = null;
@@ -188,7 +188,7 @@ export default function Game() {
     void import("@/game/engine").then(({ Engine: E }) => {
       if (dead || !root.current) return;
       let saved: Partial<Settings> = {}; try { saved = JSON.parse(localStorage.getItem("patrol") ?? "{}") as Partial<Settings>; } catch { /* first visit */ }
-      made = new E({ root: root.current, world: world.current!, gl: gl.current!, view: view.current!, panel: panel.current!, map: map.current! }, saved);
+      made = new E({ root: root.current, gl: gl.current!, view: view.current!, panel: panel.current!, map: map.current! }, saved);
       if (new URLSearchParams(location.search).has("qa")) (window as unknown as { patrol: Engine }).patrol = made;
       setEng(made); void made.boot();
     });
@@ -196,7 +196,7 @@ export default function Game() {
   }, []);
   return (
     <main className="p-root" ref={root}>
-      <canvas ref={world} className="p-world" /><canvas ref={gl} className="p-world" /><canvas ref={panel} className="p-panel" /><canvas ref={view} className="p-view" />
+      <canvas ref={gl} className="p-world" /><canvas ref={panel} className="p-panel" /><canvas ref={view} className="p-view" />
       <MapFrame eng={eng} map={map} />
       {eng ? <Shell eng={eng} /> : <div className="p-load"><h1>PATROL</h1><div className="p-bar" /><p>Starting engines</p></div>}
       <noscript>Patrol needs JavaScript to fly.</noscript>

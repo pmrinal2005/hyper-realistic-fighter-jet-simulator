@@ -1,5 +1,6 @@
 // Luminous vector head-up display. Every symbol is placed from live flight state
 // and the frame's own camera, so the ladder sits on the real horizon.
+import { canvas, ctx2d, type Cv } from "./art";
 import { VIEW } from "./camera";
 import { ACCENTS, FRIEND } from "./config";
 import { clamp, DEG, qrot, wrapD, wrapPi } from "./math";
@@ -30,7 +31,18 @@ export class Hud {
     c.strokeStyle = "rgba(0,14,10,.36)"; c.lineWidth = w + 2.1 * this.u; c.stroke();
     c.strokeStyle = col; c.lineWidth = w; c.stroke();
   }
-  private txt(s: string, x: number, y: number, col: string): void { const c = this.c; c.fillStyle = "rgba(0,14,10,.55)"; c.fillText(s, x + this.u, y + this.u); c.fillStyle = col; c.fillText(s, x, y); }
+  /** Text with a soft shadow. Strings that keep coming back are drawn once and then copied, which is several times cheaper. */
+  private txt(s: string, x: number, y: number, col: string): void {
+    const c = this.c, al = c.textAlign, key = s + c.font + col; let e = this.words.get(key);
+    if (!e) { if (this.words.size > 420) this.words.clear(); this.words.set(key, (e = { n: 0, cv: null, w: 0, h: 0 })); }
+    if (!e.cv && ++e.n > 5) {
+      const px = parseInt(/(\d+)px/.exec(c.font)?.[1] ?? "12"), w = Math.ceil(c.measureText(s).width) + 6, h = Math.ceil(px * 1.5) + 4, cv = canvas(w, h), g = ctx2d(cv); g.font = c.font; g.textBaseline = "middle"; g.textAlign = "left";
+      g.fillStyle = "rgba(0,14,10,.55)"; g.fillText(s, 3 + this.u, h / 2 + this.u); g.fillStyle = col; g.fillText(s, 3, h / 2); e.cv = cv; e.w = w; e.h = h;
+    }
+    if (e.cv) { c.drawImage(e.cv, Math.round(x - (al === "center" ? e.w / 2 : al === "right" ? e.w - 3 : 3)), Math.round(y - e.h / 2)); return; }
+    c.fillStyle = "rgba(0,14,10,.55)"; c.fillText(s, x + this.u, y + this.u); c.fillStyle = col; c.fillText(s, x, y);
+  }
+  private words = new Map<string, { n: number; cv: Cv | null; w: number; h: number }>();
   private font(px: number, w = 400): void { this.c.font = `${w} ${Math.round(px * this.u)}px ${MONO}`; }
 
   draw(h: HudIn): void {

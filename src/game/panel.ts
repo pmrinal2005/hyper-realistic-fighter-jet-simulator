@@ -38,6 +38,8 @@ export class Panel {
     g.putImageData(im, 0, 0); this.topo = c;
   }
 
+  /** Bumped whenever the painted part has changed. */
+  stamp = 0;
   layout(VW: number, VH: number, vh: number, dpr: number, night: number): void {
     const key = `${VW}x${VH}x${dpr}`;
     if (key === this.key && Math.abs(night - this.night) < 0.2) return;
@@ -53,7 +55,7 @@ export class Panel {
     const edge = cx + s / 2 + r * 1.35 + (n - 1) * step + r * 1.35;
     this.lever = { x: VW - edge > 30 * dpr ? edge + (VW - edge) * 0.42 : 0, y: vh + ph * 0.24, h: ph * 0.6 };
     const lw = Math.min(s * 0.3, 78 * dpr); this.lamps = [0, 1, 2, 3, 4].map((i) => cx + (i - 2) * (lw + 4 * dpr) - lw / 2); this.lamps.push(lw);
-    this.paint();
+    this.paint(); this.stamp++; this.bow = null;
   }
 
   private paint(): void {
@@ -130,12 +132,21 @@ export class Panel {
   }
 
   /** Canopy bow, glass sheen and every moving part. slide 0..1 raises the panel into view. */
-  draw(c: CanvasRenderingContext2D, sim: Sim, time: number, tod: number, slide: number, flash: number): void {
-    const { VW, VH, top, r, dpr } = this, ph = VH - top, off = (1 - slide) * ph * 1.12, v = sim.vel;
-    c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = slide; c.globalCompositeOperation = "source-over";
+  /** Canopy frame across the view. */
+  private arch(c: CanvasRenderingContext2D): void {
+    const { VW, top, dpr } = this;
     if (!this.bow) { const a = c.createLinearGradient(0, 0, VW, 0), b = c.createLinearGradient(0, 0, VW, 0); for (const [t, k] of [[0, "#0a0c0e"], [0.05, "#2f3539"], [0.12, "#101315"], [0.5, "#23282b"], [0.88, "#101315"], [0.95, "#353b40"], [1, "#0a0c0e"]] as const) a.addColorStop(t, k); b.addColorStop(0, "rgba(255,226,170,.22)"); b.addColorStop(0.2, "rgba(255,240,215,.05)"); b.addColorStop(0.8, "rgba(255,240,215,.05)"); b.addColorStop(1, "rgba(255,226,170,.22)"); this.bow = { a, b }; }
     const bw = Math.max(20 * dpr, VW * 0.026);
     for (let p = 0; p < 2; p++) { c.beginPath(); c.moveTo(-bw * 0.6, top); c.bezierCurveTo(VW * 0.03, top * 0.34, VW * 0.17, -bw * 0.2, VW * 0.3, -bw * 1.1); c.moveTo(VW + bw * 0.6, top); c.bezierCurveTo(VW * 0.97, top * 0.34, VW * 0.83, -bw * 0.2, VW * 0.7, -bw * 1.1); c.strokeStyle = p ? this.bow.b : this.bow.a; c.lineWidth = p ? 1.6 * dpr : bw; c.stroke(); }
+  }
+  /** Everything that does not move, as one picture of the whole view. */
+  still(): ImageData { const { VW, VH, cv } = this, t = canvas(VW, VH), c = ctx2d(t); this.bow = null; this.arch(c); this.bow = null; c.drawImage(cv, 0, VH - cv.height); return c.getImageData(0, 0, VW, VH); }
+
+  /** `baked`: the painted parts are already in the picture. */
+  draw(c: CanvasRenderingContext2D, sim: Sim, time: number, tod: number, slide: number, flash: number, baked = false): void {
+    const { VW, VH, top, r, dpr } = this, ph = VH - top, off = (1 - slide) * ph * 1.12, v = sim.vel;
+    c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = slide; c.globalCompositeOperation = "source-over";
+    if (!baked) this.arch(c);
     if (flash > 0.1) { c.globalAlpha = Math.min(0.3, flash * 0.12) * slide; c.fillStyle = "#cfdcff"; c.fillRect(0, 0, VW, top); c.globalAlpha = slide; }
     c.translate(0, off); c.textAlign = "center"; c.textBaseline = "middle"; c.lineCap = "round";
     const D = (k: string) => this.d.get(k), cream = this.night > 0.25 ? "#ffd9a8" : "#f3f0e6";

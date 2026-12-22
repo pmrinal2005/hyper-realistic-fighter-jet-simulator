@@ -1,6 +1,7 @@
 // Fixed-step simulation: 6-DOF flight model, ballistics, seekers, damage and
 // crash dynamics. State lives in flat typed arrays; the hot path is allocation free.
-import { BIOME_DUST, BIOME_ISA, H_OFF, H_SCALE, N, TEXEL, WORLD } from "./config";
+import { BF, blend } from "./biomes";
+import { H_OFF, H_SCALE, N, TEXEL, WORLD } from "./config";
 import type { Env } from "./env";
 import { Fx, PT } from "./fx";
 import { PART, RAILS } from "./jetMesh";
@@ -201,17 +202,16 @@ export class Sim {
     this.place(i, x, Math.max(700, top + agl), z, hdg);
   }
   teleport(biome: number): void {
-    const s = this.world.spawn, x = s[biome * 2], z = s[biome * 2 + 1];
-    // Look for a heading with open, interesting ground ahead.
-    let best = 0, bs = -1e9;
-    for (let k = 0; k < 12; k++) {
-      const a = (k / 12) * 6.283;
-      let hi = 0, dev = 0, last = this.ground(x, z);
-      for (let d = 300; d < 5200; d += 300) { const g = this.ground(x + Math.sin(a) * d, z - Math.cos(a) * d); hi = Math.max(hi, g); dev += Math.abs(g - last); last = g; }
-      const sc = dev * 0.5 - hi * 0.6 - Math.abs(wrapPi(a - this.env.sun.az)) * 90;
-      if (sc > bs) { bs = sc; best = a; }
+    const s = this.world.spawn, cx = s[biome * 2], cz = s[biome * 2 + 1];
+    // stand off a few kilometres from the heart of the region and face it, wherever the view is most open and varied
+    let bx = cx, bz = cz, best = 0, bs = -1e9;
+    for (let k = 0; k < 16; k++) for (const off of [2600, 3700]) {
+      const a = (k / 16) * 6.283, x = cx - Math.sin(a) * off, z = cz + Math.cos(a) * off, h0 = this.ground(x, z); let hi = 0, dev = 0, far = 0, last = h0;
+      for (let d = 300; d < 6400; d += 300) { const g = this.ground(x + Math.sin(a) * d, z - Math.cos(a) * d); if (d < 2400) hi = Math.max(hi, g); else far = Math.max(far, g); dev += Math.abs(g - last); last = g; }
+      const sc = dev * 0.4 - Math.max(0, hi - h0 - 120) * 1.6 - h0 * 0.35 + Math.min(900, far) * 0.3 - Math.abs(wrapPi(a - this.env.sun.az)) * 45 - (off > 3000 ? 60 : 0);
+      if (sc > bs) { bs = sc; best = a; bx = x; bz = z; }
     }
-    this.spawnAt(0, x, z, best, 560);
+    this.spawnAt(0, bx, bz, best, 480);
   }
   setBots(n: number, skill: number, wingman: boolean): void {
     const names = ["FALCON-1", "CRIMSON-1", "DART-3", "VALKYRIE", "FALCON-2", "CRIMSON-2", "DART-5", "SABRE-9"], acc = [1, 0, 3, 7, 5, 4, 6, 9];
@@ -257,8 +257,7 @@ export class Sim {
     this.ppos.set(this.pos); this.pq.set(this.q);
     if (this.tick % 20 === 0) {
       const b = this.env.biome;
-      this.isa = 0; this.dustC[0] = this.dustC[1] = this.dustC[2] = 0;
-      for (let k = 0; k < 8; k++) { this.isa += b[k] * BIOME_ISA[k]; for (let c = 0; c < 3; c++) this.dustC[c] += b[k] * BIOME_DUST[k][c]; }
+      this.isa = blend(b, BF.ISA); for (let c = 0; c < 3; c++) this.dustC[c] = blend(b, BF.DR + c);
     }
     this.calm += dt; this.hitT += dt; this.evadeT += dt; this.killT += dt;
     this.shake *= 1 - 5 * dt;

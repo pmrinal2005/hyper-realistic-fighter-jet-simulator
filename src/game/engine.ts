@@ -5,7 +5,8 @@ import { skySample } from "./atmosphere";
 import { Sound } from "./audio";
 import { CGAIN, CH, CN, cloudProfile, CTILE } from "./bake";
 import { Camera, VIEW } from "./camera";
-import { ACCENTS, BIOMES, FRIEND, TIMES, WORLD } from "./config";
+import { BIOME } from "./biomes";
+import { ACCENTS, FRIEND, TIMES, WORLD } from "./config";
 import { buildWorld, Hand, type Built } from "./crew";
 import { Env, P, type SkyPack } from "./env";
 import { Fx, LS, MAXL } from "./fx";
@@ -13,12 +14,12 @@ import { GpuWorld } from "./gpu";
 import { FT, Hud, KT } from "./hud";
 import { paintLivery, PART } from "./jetMesh";
 import { clamp, DEG, mulberry, smooth, wrapD, wrapW } from "./math";
+import { Viewer } from "./viewer";
 import { MiniMap } from "./minimap";
 import { sharedMemory } from "./native";
 import { Net, type Peer, type RoomCfg, type Welcome, type Wire } from "./net";
 import { Painter } from "./painter";
 import { Panel } from "./panel";
-import type { SkyMeta } from "./cpuCore";
 import { J, JOB } from "./raster";
 import { Scene, type Bolt } from "./scene";
 import { DS, KIND, MF, MJ, MS, ND, NM, Sim, ST } from "./sim";
@@ -35,7 +36,7 @@ export interface Ui {
   set: Settings; seed: number; room: string; count: number; link: string; feed: { id: number; text: string; color: string }[]; roster: Row[] | null;
   msl: number; flares: number; ammo: number; hull: number; kt: number; mach: number; alt: number; kills: number; fps: number; res: string; gpu: boolean; down: boolean; map: boolean;
 }
-export interface Dom { root: HTMLElement; world: Cv; gl: Cv; view: Cv; panel: Cv; map: Cv }
+export interface Dom { root: HTMLElement; gl: Cv; view: Cv; panel: Cv; map: Cv }
 
 const lin = (hex: string): number[] => [1, 3, 5].map((i) => (parseInt(hex.slice(i, i + 2), 16) / 255) ** 2.2);
 const ACC = ACCENTS.map(lin), FRI = lin(FRIEND);
@@ -59,7 +60,8 @@ export class Engine {
   // world and simulation
   private pool: Hand[] = [];
   private baker!: Hand;
-  private skyHand: Hand | null = null;
+  /** Draws clouds and aircraft; the same worker as the strips on two-core machines. */
+  private aux!: Hand; private viewer: Viewer | null = null; private small = false;
   private built!: Built;
   sim!: Sim;
   readonly env = new Env();
@@ -73,19 +75,20 @@ export class Engine {
   readonly sound = new Sound();
   private gpu: GpuWorld | null = null;
   // frame state
-  private vc: CanvasRenderingContext2D;
+  private vc!: CanvasRenderingContext2D;
   readonly p = new Float64Array(P.SIZE);
   private fwd = this.p.subarray(9, 12);
   private jobs = new Float32Array(60 * JOB);
   private VW = 0; private VH = 0; private vh = 0; private dpr = 1;
-  /** World detail as a fraction of the display resolution. */
-  scale = 0.6;
-  /** Output resolution of the world layer, background milliseconds per worker and frame, share of missed refreshes, refresh interval. */
-  private outS = 1; private budget = 7; private slip = 0; private pace = 16.7; private best = 16.7; private ease = 0;
+  /** World detail: shaded texels per canvas pixel. */
+  scale = 0.7;
+  /** Inner resolution of the display (0 full, 1 two thirds, 2 half), share of late frames, main-thread work per frame, refresh interval. */
+  level = 0; private late = 0; private busy = 6; private best = 16.7; private calm = 0; private bar = 0; private barT = 0; private sizeT = 0; private seen = 0;
   private tier = 0; private gn = 0; private frames = 0; private fpsT = 0;
-  /** 0 idle, 1 with the workers, 2 ready to show. */
-  private flight = 0; private last = 0; private tick = 0; private raf = 0; private dirty = 4; private drawn = 0; private jump = true;
-  private skyRun = false; private skyT = 0; private skyMs = 60; private lutNew = true;
+  private last = 0; private tick = 0; private raf = 0; private skip = 0; private dirty = 4; private drawn = 0; private jump = true;
+  /** Panel paint job kept in the picture: -1 none. */
+  private baked = -1;
+  private thumb = canvas(320, 180); private thumbT = 0;
   time = 0;
   private dt = 0.016;
   private stopped = false;
@@ -108,7 +111,6 @@ export class Engine {
       seed: Number(new URLSearchParams(location.search).get("seed")) || 20260, room: "", count: 1, link: "", feed: [], roster: null,
       msl: 15, flares: 6, ammo: 520, hull: 100, kt: 0, mach: 0, alt: 0, kills: 0, fps: 60, res: "", gpu: false, down: false, map: true,
     };
-    this.vc = el.view.getContext("2d")!;
     this.panel = new Panel(el.panel); this.map = new MiniMap(el.map);
     this.sound.vol = this.ui.set.vol;
   }
@@ -116,36 +118,37 @@ export class Engine {
   // ── start-up ───────────────────────────────────────────────────────────────
   async boot(): Promise<void> {
     try {
-      // strip workers leave one hardware thread for the page and the compositor; the sky thread is mostly asleep
-      const q = new URLSearchParams(location.search), hc = navigator.hardwareConcurrency || 4, n = clamp(Number(q.get("threads")) || (hc <= 2 ? 2 : hc - 1), 2, 6), plain = q.get("simd") === "0", bad = (why: string) => this.put({ error: `A background worker failed: ${why}` });
-      this.pool = Array.from({ length: n }, () => new Hand(bad)); this.baker = new Hand(bad);
+      // One worker does everything on two cores; otherwise clouds and aircraft get their own, and the page keeps a core to itself.
+      const q = new URLSearchParams(location.search), hc = navigator.hardwareConcurrency || 4, plain = q.get("simd") === "0", bad = (why: string) => this.put({ error: `A background worker failed: ${why}` });
       // A hardware GPU takes over the world when there is one; everything else stays identical.
       this.gpu = q.get("gpu") === "0" ? null : GpuWorld.create(this.el.gl, q.get("gpu") === "1");
+      const n = clamp(Number(q.get("threads")) || (this.gpu ? Math.min(3, hc - 1) : hc <= 2 ? 1 : hc <= 4 ? 2 : hc <= 6 ? 3 : 4), 1, 6); this.small = hc <= 2 && !this.gpu;
+      this.pool = Array.from({ length: n }, () => new Hand(bad)); this.baker = new Hand(bad); this.aux = this.small ? this.pool[0] : new Hand(bad);
+      this.vc = this.el.view.getContext("2d", { alpha: !!this.gpu })!;
       if (this.gpu) { const ch = new MessageChannel(); this.gpu.listen(ch.port1); await this.baker.call({ k: "peers", ports: [] }); void this.baker.call({ k: "raw", port: ch.port2 }, [ch.port2]); }
       else {
+        this.viewer = await Viewer.create(plain);
         const mem = q.get("shared") === "0" ? null : sharedMemory(n), ports: MessagePort[] = [], priv: MessagePort[] = [], link = (h: Hand, to: MessagePort[]) => { const ch = new MessageChannel(); void h.call({ k: "peer", port: ch.port1 }, [ch.port1]); to.push(ch.port2); };
-        this.skyHand = new Hand(bad);
-        this.pool.forEach((h, i) => { void h.call({ k: "strip", mem, i, plain }); link(h, ports); if (!mem) link(h, priv); });
-        void this.skyHand.call({ k: "skyinit", mem, n, plain, ports: priv }, priv); link(this.skyHand, ports);
-        await this.baker.call({ k: "peers", ports, mem }, ports);
+        this.pool.forEach((h, i) => { void h.call({ k: "role", mem, i, n, sky: this.small, plain }); link(h, ports); if (!mem && !this.small) link(h, priv); });
+        if (!this.small) { void this.aux.call({ k: "role", mem, i: -1, n, sky: true, plain, ports: priv }, priv); link(this.aux, ports); }
+        await this.baker.call({ k: "peers", ports, mem, skyLast: !this.small }, ports);
       }
-      this.el.gl.style.display = this.gpu ? "block" : "none"; this.el.world.style.display = this.gpu ? "none" : "block";
-      const livery = paintLivery().data;
-      for (const h of this.pool) void h.call({ k: "livery", px: livery });
-      this.painter = new Painter(this.pool, this.el.world);
+      this.el.gl.style.display = this.gpu ? "block" : "none";
+      const livery = paintLivery().data; for (const slot of [0, 2]) void this.aux.call({ k: "livery", slot, px: livery });
+      this.painter = new Painter(this.pool, this.aux, this.viewer, (x, z) => this.sim.ground(x, z));
+      this.painter.jetGap = this.small ? 30 : 14; this.painter.passGap = this.small ? 70 : 55; this.painter.skyGap = this.small ? 460 : 260;
       this.scene = new Scene(this.vc);
       this.put({ gpu: !!this.gpu });
       this.listen();
       await this.load(this.ui.seed);
       if (this.stopped) return;
       this.put({ phase: "title" });
-      this.last = this.tick = performance.now(); this.raf = requestAnimationFrame(this.loop);
     } catch (e) { this.put({ error: e instanceof Error ? e.message : String(e) }); }
   }
 
   private async load(seed: number): Promise<void> {
     this.put({ phase: "load", seed, prog: 0.01, msg: "Raising mountains" });
-    const b = (this.built = await buildWorld(this.skyHand ? [...this.pool, this.skyHand] : this.pool, this.baker, seed, (prog, msg) => { if (prog > this.ui.prog) this.put({ prog, msg }); }));
+    const b = (this.built = await buildWorld(this.small ? this.pool : [...this.pool, this.aux], this.baker, seed, (prog, msg) => { if (prog > this.ui.prog) this.put({ prog, msg }); }));
     this.fx.clear();
     this.sim = new Sim({ height: b.height, climate: b.climate, spawn: b.spawn }, this.env, this.fx, {
       sound: (n, x, y, z, g) => this.sfx(n, x, y, z, g), feed: (t, c) => this.feed(t, c), net: (e) => this.tell(e), flash: (t) => { this.note = t; this.noteT = 0; },
@@ -162,20 +165,16 @@ export class Engine {
     this.env.tick(0, this.tod0, this.wx0, seed); this.env.locate(b.climate, this.sim.pos[0], this.sim.pos[2]);
     this.sunDir = [0, 0, 0]; this.cldKey.fill(9);
     this.skyBusy = this.sunBusy = this.cldBusy = false;
-    this.cam.update(this.sim, 0.016, 0); this.bakes();
-    if (this.gpu) await this.gpu.ready; else await Promise.all(this.pool.map((h) => h.ready));
+    this.painter.reset(); this.cam.update(this.sim, 0.016, 0); this.bakes();
+    if (this.gpu) await this.gpu.ready; else await Promise.all((this.small ? this.pool : [...this.pool, this.aux]).map((h) => h.ready));
     const nap = () => new Promise((r) => setTimeout(r, 8)); while (!this.env.sky || this.sunBusy || this.cldBusy) await nap();
-    // draw the opening view before the loading screen lifts; the repeats let the compiler warm up and calibrate detail
-    this.painter.reset();
-    for (let k = 0; k < (this.gpu ? 1 : 3) && !this.stopped; k++) {
-      this.jump = true; this.last = performance.now() - 16; this.measure(); this.begin(performance.now()); while ((this.flight as number) === 1) await nap(); this.present();
-      if (this.skyHand) { this.skyTick(performance.now(), true); while (this.skyRun) await nap(); if (k > 0) this.scale = clamp(this.scale * Math.sqrt(26 / Math.max(4, this.painter.ms)), 0.46, 1); }
-      this.put({ prog: 0.95 + k * 0.02 });
-    }
+    // the opening view is drawn before the loading screen lifts; a few passes let the compiler warm up and detail settle
+    this.jump = true; this.last = this.tick = performance.now(); this.raf = requestAnimationFrame(this.loop);
+    const t0 = performance.now(); while (!this.stopped && performance.now() - t0 < 6000 && !(this.painter.posed && (this.gpu || (this.painter.passes >= 4 && this.painter.skies >= 1)))) { await nap(); this.put({ prog: Math.min(0.995, 0.95 + this.painter.passes * 0.01) }); }
     this.put({ prog: 1 });
   }
 
-  dispose(): void { this.stopped = true; cancelAnimationFrame(this.raf); for (const f of this.off) f(); this.net?.close(); this.sound.toggle(false); for (const h of this.pool) h.w.terminate(); this.skyHand?.w.terminate(); this.baker?.w.terminate(); }
+  dispose(): void { this.stopped = true; cancelAnimationFrame(this.raf); for (const f of this.off) f(); this.net?.close(); this.sound.toggle(false); for (const h of this.pool) h.w.terminate(); this.aux?.w.terminate(); this.baker?.w.terminate(); }
 
   // ── settings: the title card, the pause menu and rooms all come through here ─
   set(p: Partial<Settings>): void {
@@ -210,7 +209,7 @@ export class Engine {
   }
 
   /** Discards this world and builds another from a new seed. */
-  async reseed(seed: number): Promise<void> { cancelAnimationFrame(this.raf); while (this.flight === 1 || this.skyRun) await new Promise((r) => setTimeout(r, 8)); this.flight = 0; this.env.sky = null; await this.load(seed); this.last = this.tick = performance.now(); this.put({ phase: "title" }); this.raf = requestAnimationFrame(this.loop); }
+  async reseed(seed: number): Promise<void> { cancelAnimationFrame(this.raf); this.env.sky = null; await this.load(seed); this.put({ phase: "title" }); }
 
   solo(): void {
     const s = this.ui.set; this.sim.online = false; this.sim.isHost = true; this.sim.gcas = s.gcas;
@@ -296,66 +295,84 @@ export class Engine {
   }
 
   // ── frame pipeline ─────────────────────────────────────────────────────────
-  /** Each refresh shows the frame the workers have just finished, then sends them the next one. */
   private loop = (now: number): void => {
     if (this.stopped) return; this.raf = requestAnimationFrame(this.loop);
-    const gap = now - this.tick; this.tick = now; if (gap > 1 && gap < 250) { this.pace += (gap - this.pace) * 0.04; this.best = Math.min(this.best + 0.0004, Math.max(4, this.pace)); }
-    if (this.flight === 1) { this.slip += (1 - this.slip) * 0.05; return; }
-    if (this.pace < 12 && now - this.last < 12.4) return; // fast displays get an even divisor instead of a race
-    if (this.flight === 2) this.present();
-    this.slip -= this.slip * 0.05;
-    this.begin(now);
+    const gap = now - this.tick; this.tick = now;
+    // refresh interval: settles on the shortest gap that keeps coming back
+    if (gap > 3 && gap < 60) this.best += gap < this.best * 0.8 ? (gap - this.best) * 0.12 : gap < this.best * 1.2 ? (gap - this.best) * 0.04 : 0.002;
+    const div = Math.max(1, Math.round(13.4 / this.best)); if (div > 1 && ++this.skip % div) return; // fast displays get an even divisor
+    this.draw(now, this.best * div);
   };
 
   /** Main-thread milliseconds of the last frame: advancing it and drawing it. */
   readonly cost = [0, 0];
-  private begin(now: number): void {
-    const { sim, env, cam, p } = this, frozen = this.ui.paused && !this.net, dt = (this.dt = clamp((now - this.last) / 1000, 0.001, 0.12)), t0 = performance.now();
-    // a paused sortie redraws only when something changed, and then barely
+  /** One displayed frame, start to finish. Nothing in here waits for a worker. */
+  private draw(now: number, period: number): void {
+    const { sim, env, cam, p, painter, viewer } = this, frozen = this.ui.paused && !this.net, gap = now - this.last, dt = (this.dt = clamp(gap / 1000, 0.001, 0.12)), t0 = performance.now(), fly = this.ui.phase === "fly";
+    // a paused sortie redraws only when something changed, and then barely; the title idles at half rate on weak machines
     if (frozen && this.dirty <= 0 && now - this.drawn < 700) return;
+    if (this.small && !fly && gap < 30 && this.ui.phase === "title") return;
     this.last = now; this.drawn = now; this.dirty--;
     if (!frozen) {
       this.time += dt; this.noteT += dt; this.controls(now);
-      const was = sim.st[0]; sim.advance(dt); if (was === ST.DEAD && sim.st[0] === ST.FLY) this.snapEx = false;
+      const was = sim.st[0]; sim.advance(dt); if (was === ST.DEAD && sim.st[0] === ST.FLY) { this.snapEx = false; cam.snap(sim); }
       env.tick(dt, this.tod0, this.wx0, this.ui.seed); this.lightning(dt); this.passes();
       const x = sim.pos[0], z = sim.pos[2]; if (x < 0 || z < 0 || x >= WORLD || z >= WORLD) { const ax = wrapW(x) - x, az = wrapW(z) - z; sim.rebase(ax, az); cam.pos[0] += ax; cam.pos[2] += az; }
       if (this.net) this.beat(now);
     }
     if ((this.frames & 15) === 0) { env.locate(this.built.climate, sim.pos[0], sim.pos[2]); cloudProfile(env.w.cover, env.w.storm, this.thr, this.amb); }
     this.measure();
-    cam.side = this.VW > this.VH * 1.15 ? 0.27 : 0;
+    const { VW, VH, dpr } = this;
+    cam.side = VW > VH * 1.15 ? 0.27 : 0;
     cam.update(sim, frozen ? 0.0001 : dt, this.time);
-    const k = smooth(0.02, 0.98, cam.cockpit), vh = (this.vh = Math.round(this.VH * (1 - 0.36 * k)));
-    const g = this.ui.set.gfx, W = Math.max(400, Math.round((this.VW * this.outS) / 8) * 8), H = Math.round((vh * W) / this.VW), dens = Math.min(1.1, this.scale * (this.VW / W));
-    cam.write(p, W, H, sim, this.time, env.w.storm * 0.6 * env.inCloud);
+    const ck = cam.cockpit, k = smooth(0.02, 0.98, ck), vh = (this.vh = Math.round(VH * (1 - 0.36 * k))), g = this.ui.set.gfx;
+    cam.write(p, VW, vh, sim, this.time, env.w.storm * 0.6 * env.inCloud);
     env.inCloud += ((sim.cloudFn?.(p[0], p[1], p[2]) ?? 0) - env.inCloud) * Math.min(1, dt * 5);
-    p[P.GR] = g === "ultra" ? 0.0115 : 0.0145; p[P.CS] = this.scale * this.VW > 1300 ? 6 : 4; p[P.Q] = dens; p[P.FAR] = 42000; p[P.OW] = sim.h(p[0], p[2]) < 0 ? 1 : 0; p[P.SH] = clamp(0.46 - this.scale * 0.34, 0.08, 0.34);
-    env.fill(p, this.snapEx ? 0 : dt, p[1], this.fwd);
-    Scene.lights(p, sim); this.bakes();
-    // the own aircraft is always job 0 when it is in view
-    let nj = this.build(), jobs = this.jobs; const foc = (p[P.FOC] * this.VW) / W;
-    if (!nj || jobs[J.TAG] !== 0 || jobs[0] !== 0 || sim.st[0] !== ST.FLY) this.painter.drop(); else if (this.painter.reuse(jobs, p, foc, this.VW, vh)) { jobs = jobs.subarray(JOB); nj--; }
-    this.flight = 1;
-    this.painter.start({ p, W, H, jobs, nj, VW: this.VW, VH: vh, foc, sky: this.skyNew && env.sky ? env.sky.lut : null, world: !this.gpu, glare: this.tier > 1 ? 0 : 0.85, dt, budget: this.budget, cut: this.jump || cam.cut }, () => { this.flight = 2; });
-    this.jump = cam.cut = false;
-    if (this.skyNew) { this.skyNew = false; this.lutNew = true; this.gpu?.sky(env.sky!); if (this.snapEx) this.snapEx = false; }
-    if (!frozen || this.dirty > 0) this.skyTick(now);
-    if (!frozen) this.govern();
+    p[P.GR] = g === "ultra" ? 0.0115 : 0.0145; p[P.CS] = VW * this.scale > 1300 ? 6 : 4; p[P.Q] = Math.min(1.05, this.scale); p[P.FAR] = 42000; p[P.OW] = sim.h(p[0], p[2]) < 0 ? 1 : 0; p[P.SH] = clamp(0.42 - this.scale * 0.26, 0.12, 0.32);
+    env.fill(p, this.snapEx ? 0 : dt, p[1], this.fwd); Scene.lights(p, sim); this.bakes();
+    if (this.skyNew) { this.skyNew = false; painter.setSky(env.sky!.lut); this.gpu?.sky(env.sky!); this.snapEx = false; }
+    const cut = this.jump || cam.cut, shown = this.gpu ? true : env.sky !== null && painter.world(p, dt, cut, now); this.jump = cam.cut = false;
+    if (viewer && env.sky && (!frozen || this.dirty > 0)) painter.clouds(p, now, Math.atan(Math.hypot(VW, vh) / 2 / p[P.FOC]), g === "ultra" ? 0.0046 : g === "performance" || this.tier > 1 ? 0.0075 : 0.0058, cut);
+    if (env.sky) painter.jets(this.jobs, this.build(), p, VW, vh, p[P.FOC], now, null);
     this.cost[0] = performance.now() - t0;
+    if (!shown) return; // the camera has jumped: the last picture stays up for the few frames the new one takes
+
+    const c = this.vc, ps = this.el.panel.style, slide = smooth(0.25, 1, ck);
+    c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = "source-over"; c.globalAlpha = 1;
+    if (this.gpu) { this.gpu.draw(p, VW, vh, this.time); const hpx = `${vh / dpr}px`, gs = this.el.gl.style; if (gs.height !== hpx) gs.height = hpx; c.clearRect(0, 0, VW, VH); }
+    else {
+      // once the cockpit is up its painted parts live in the picture itself; a canvas that is overwritten whole needs no copy of its old contents
+      const up = slide > 0.999, v = viewer!; if (slide > 0.002) this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]);
+      if (up) { if (this.baked !== this.panel.stamp) { const d = this.panel.still(); this.baked = v.cockpit(d.data, VW, VH, vh) ? this.panel.stamp : -2; } } else { if (this.baked !== -1) { v.cockpit(null); this.baked = -1; } if (vh < VH) v.blank(VW, VH, vh); }
+      c.putImageData(v.render(p, VW, vh, this.level, VH), 0, 0);
+      if (ck > 0.5 && env.w.rain > 0.05 && now - this.thumbT > 90) { this.thumbT = now; this.shrink(vh); }
+    }
+    const b = this.bolt; b.t += dt; b.amp = b.t < 0.5 ? Math.max(0, 1 - b.t * 2) * (0.55 + 0.45 * Math.sin(b.t * 70)) : 0;
+    this.scene.draw({ sim, env, p, painter, VW, VH: vh, world: this.gpu ? this.el.gl : this.thumb, grid: !this.gpu, cockpit: ck, budget: this.gpu ? 6e6 : [1.9e6, 1.1e6, 6e5][this.tier], bolt: b.amp > 0 ? b : null, time: this.time, dt, dpr });
+    if (fly) {
+      const e = this.scene; e.veil(150, 160, 170, this.mist * 0.55 * ck, VW, vh); e.veil(4, 6, 9, sim.gStrain * 1.05, VW, vh); if (sim.gStrain > 0.72) e.veil(4, 6, 9, (sim.gStrain - 0.72) * 3, VW, vh); e.veil(190, 14, 10, sim.redout * 0.72, VW, vh);
+      this.hud.draw({ c, sim, proj: this.scene.proj, VW, VH: vh, dpr, view: this.camPick, time: this.time, cur: this.ui.touch || this.ui.paused || !sim.inp.active ? null : { x: this.mouse.x * dpr, y: this.mouse.y * dpr }, note: this.note, noteT: this.noteT, hidden: (x, y, d) => { if (!viewer) return false; viewer.probe(x, y); return viewer.dist < d - 70; } });
+    }
+    if (slide > 0.002) {
+      this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]);
+      // over the GPU's picture the painted panel is its own layer; without one a single canvas is cheaper to put on screen
+      if (this.gpu) { ps.visibility = "visible"; ps.transform = `translateY(${((1 - slide) * 112).toFixed(1)}%)`; } else if (this.baked < 0) { const cv = this.el.panel; c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = 1; c.drawImage(cv, 0, Math.round(VH - cv.height + (1 - slide) * 1.12 * cv.height)); }
+      this.panel.draw(c, sim, this.time, env.tod, slide, env.flash, this.baked >= 0);
+    } else if (ps.visibility !== "hidden") ps.visibility = "hidden";
+    if (fly && this.mapOn && this.frames % 4 === 0) this.map.draw(sim, this.time, dt * 4);
+    this.mixer(); this.stats(); this.frames++;
+    const all = performance.now() - t0; this.cost[1] = all - this.cost[0]; if (!frozen) this.govern(now, gap, period, all);
+  }
+  /** A small copy of the view for the drops on the canopy to refract. */
+  private shrink(vh: number): void {
+    const { VW } = this, w = 320, h = 180, s = new Uint32Array(this.viewer!.pixels(VW, vh).buffer as ArrayBuffer, this.viewer!.pixels(VW, vh).byteOffset, VW * vh), c = this.thumb.getContext("2d")!, im = c.createImageData(w, h), d = new Uint32Array(im.data.buffer);
+    for (let y = 0; y < h; y++) for (let x = 0, r = ((y * vh / h) | 0) * VW; x < w; x++) d[y * w + x] = s[r + ((x * VW / w) | 0)]; c.putImageData(im, 0, 0);
   }
 
-  /** Asks the sky thread for fresh cloud around where the camera will be looking. It never gets more than half a core. */
-  private skyTick(now: number, force = false): void {
-    const h = this.skyHand, p = this.p, s = this.env.sky; if (!h || this.skyRun || !s || (!force && now - this.skyT < Math.max(70, this.skyMs * 2.4))) return;
-    const T = (this.skyMs * 1.5 + 60) / 1000, g = this.ui.set.gfx, half = Math.min(1.5, Math.atan(Math.hypot(p[P.W], p[P.H]) / 2 / p[P.FOC]) + 0.13), t0 = performance.now();
-    this.skyRun = true; this.skyT = now;
-    void h.call({ k: "skyrun", job: { p, ax: this.painter.axis(p, T), half, cell: g === "ultra" ? 0.0046 : g === "performance" || this.tier > 1 ? 0.0078 : 0.006, lut: this.lutNew ? s.lut : null, seq: this.frames } }).then((r) => { this.skyRun = false; if (r.meta) this.painter.sky = r.meta as SkyMeta; this.skyMs += (performance.now() - t0 - this.skyMs) * 0.3; if (this.ui.paused) this.dirty = Math.max(this.dirty, 2); });
-    this.lutNew = false;
-  }
-
+  /** Canvas at the display's own resolution: a browser without a GPU spends more time stretching a canvas than we need to fill it. */
   private measure(): void {
-    const w = innerWidth, h = innerHeight, cap = Math.sqrt((this.gpu ? 5.2e6 : 2.3e6) / (w * h)), dpr = clamp(Math.min(devicePixelRatio || 1, Math.max(cap, 0.8)), 0.8, 2.5), v = this.el.view, W = Math.round(w * dpr), H = Math.round(h * dpr);
-    if (v.width !== W || v.height !== H) { v.width = W; v.height = H; this.VW = W; this.VH = H; this.dpr = W / w; }
+    const w = innerWidth, h = innerHeight, cap = Math.sqrt((this.gpu ? 5.2e6 : 3.8e6) / (w * h)), k = clamp(Math.min(devicePixelRatio || 1, cap), 0.5, 2.5), v = this.el.view, W = Math.round(w * k), H = Math.round(h * k);
+    if (v.width !== W || v.height !== H) { v.width = W; v.height = H; this.VW = W; this.VH = H; this.dpr = W / w; this.baked = -3; }
     this.map.size(this.el.map.clientWidth || 188, Math.max(1, Math.min(2, devicePixelRatio || 1)));
   }
 
@@ -384,7 +401,7 @@ export class Engine {
       if (env.sky) skySample(env.sky.lut, Math.atan2(dx, -dz) - p[P.SZ], Math.max(0.012, Math.asin(clamp(dy / (d + 1), -1, 1))), c);
       for (let k = 0; k < 3; k++) { const t = Math.exp(-d * (p[P.FR + k] * Math.exp(-p[1] / 8000) + fs)); a[o + J.FT + k] = t; a[o + J.FA + k] = c[k] * p[P.EX] * p[P.FG + k] * (1 - t); }
       let sun = 1; if (sim.cloudFn && y < env.w.top && p[P.LD + 1] > 0.04) { let tau = 0; const base = Math.max(y, env.w.base); for (let k = 0; k < 4; k++) { const Y = base + ((env.w.top - base) * (k + 0.5)) / 4, t = (Y - y) / p[P.LD + 1]; if (t < 30000) tau += sim.cloudFn(x + p[P.LD] * t, Y, z + p[P.LD + 2] * t); } sun = Math.exp(-tau * 1.1); }
-      a[o + J.SUN] = sun; a[o + J.TAG] = tag;
+      a[o + J.SUN] = sun; a[o + J.TAG] = tag; a[o + J.CAN] = 1.25; a[o + J.CAN + 1] = 0.92; a[o + J.CAN + 2] = 0.42; a[o + J.RO] = 0.4; a[o + J.F0] = 0.06; a[o + J.BURN] = 1; a[o + J.BURN + 1] = 0.44; a[o + J.BURN + 2] = 0.19; a[o + J.NX] = 0.8; a[o + J.NY] = 0.02;
       for (let k = 0, q2 = 0; k < MAXL; k++, q2 += LS) { if (lights[q2 + 7] <= 0) continue; const ex = wrapD(lights[q2] - x), ey = lights[q2 + 1] - y, ez = wrapD(lights[q2 + 2] - z), e = 1 / (1 + (ex * ex + ey * ey + ez * ez) / (lights[q2 + 6] ** 2)), f = e * e * (lights[q2 + 7] / lights[q2 + 8]); for (let i = 0; i < 3; i++) a[o + J.GLOW + i] += lights[q2 + 3 + i] * f * lk; }
       return o;
     };
@@ -393,7 +410,7 @@ export class Engine {
       const o = add(0, sim.rpos[i * 3], sim.rpos[i * 3 + 1], sim.rpos[i * 3 + 2], sim.rq, i * 4, i); if (o < 0) continue;
       for (let k = 0; k < 5; k++) a[o + J.SURF + k] = sim.surf[i * 5 + k];
       a[o + J.NOZ] = 0.16 * sim.ab[i] - 0.07 * sim.spool[i] * (1 - sim.ab[i]); a[o + J.AB] = sim.ab[i]; a[o + J.HIDE] = sim.hide[i] | ((~sim.msl[i] & 15) << 13);
-      const col = sim.accent[i] === 255 ? FRI : ACC[sim.accent[i] % 12]; for (let k = 0; k < 3; k++) a[o + J.ACC + k] = col[k];
+      const col = sim.accent[i] === 255 ? FRI : ACC[sim.accent[i] % 12]; for (let k = 0; k < 3; k++) a[o + J.ACC + k] = col[k]; a[o + J.TEX] = i === 0 ? 0 : 2;
       a[o + J.DMG] = clamp(1 - sim.hull[i] / 100, 0, 1);
     }
     const M = sim.mis; for (let i = 0, o = 0; i < NM; i++, o += MS) if (M[o + MF.LIVE]) add(2, M[o], M[o + 1], M[o + 2], M, o + MF.Q, 100 + i);
@@ -407,48 +424,32 @@ export class Engine {
     return n;
   }
 
-  private present(): void {
-    this.flight = 0; if (this.stopped) return;
-    const e0 = performance.now(); this.painter.assemble();
-    const { sim, env, cam, p, vc: c, VW, VH, vh, dpr, painter, dt } = this, fly = this.ui.phase === "fly", ck = cam.cockpit, s = this.el.world.style;
-    if (this.gpu) this.gpu.draw(p, VW, vh, this.time);
-    const hpx = `${vh / dpr}px`; if (s.height !== hpx) { s.height = hpx; this.el.gl.style.height = hpx; }
-    c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = "source-over"; c.globalAlpha = 1; c.clearRect(0, 0, VW, VH);
-    const b = this.bolt; b.t += dt; b.amp = b.t < 0.5 ? Math.max(0, 1 - b.t * 2) * (0.55 + 0.45 * Math.sin(b.t * 70)) : 0;
-    this.scene.draw({ sim, env, p, painter, VW, VH: vh, world: this.gpu ? this.el.gl : this.el.world, grid: !this.gpu, cockpit: ck, budget: this.gpu ? 6e6 : [1.9e6, 1.1e6, 6e5][this.tier], bolt: b.amp > 0 ? b : null, time: this.time, dt, dpr });
-    if (fly) {
-      const e = this.scene; e.veil(150, 160, 170, this.mist * 0.55 * ck, VW, vh); e.veil(4, 6, 9, sim.gStrain * 1.05, VW, vh); if (sim.gStrain > 0.72) e.veil(4, 6, 9, (sim.gStrain - 0.72) * 3, VW, vh); e.veil(190, 14, 10, sim.redout * 0.72, VW, vh);
-      const sc = painter.GW / VW, sr = painter.GH / vh;
-      this.hud.draw({ c, sim, proj: this.scene.proj, VW, VH: vh, dpr, view: this.camPick, time: this.time, cur: this.ui.touch || this.ui.paused || !sim.inp.active ? null : { x: this.mouse.x * dpr, y: this.mouse.y * dpr }, note: this.note, noteT: this.noteT, hidden: (x, y, d) => !this.gpu && painter.occD[clamp((y * sr) | 0, 0, painter.GH - 1) * painter.GW + clamp((x * sc) | 0, 0, painter.GW - 1)] < d - 70 });
-    }
-    const slide = smooth(0.25, 1, ck), ps = this.el.panel.style;
-    if (slide > 0.002) { this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]); ps.visibility = "visible"; ps.transform = `translateY(${((1 - slide) * 112).toFixed(1)}%)`; this.panel.draw(c, sim, this.time, env.tod, slide, env.flash); } else if (ps.visibility !== "hidden") ps.visibility = "hidden";
-    if (fly && this.mapOn && this.frames % 3 === 0) this.map.draw(sim, this.time, dt * 3);
-    this.mixer(); this.stats();
-    this.frames++; this.cost[1] = performance.now() - e0;
-  }
-
   /**
-   * Smoothness first. Missed refreshes shrink the background budget, then the
-   * output size. World detail follows how long a background pass takes, aiming
-   * for a fresh world every two to three refreshes.
+   * Smoothness first. Late frames, or a page thread with little time to spare,
+   * lower the inner resolution within a few frames; it recovers slowly, and not
+   * past a level that has just failed. World detail follows how long a pass
+   * takes in the background, which never affects the frame rate.
    */
-  private govern(): void {
-    if (++this.gn < 20) return; this.gn = 0;
-    const g = this.ui.set.gfx, over = this.slip > 0.1 || this.pace > this.best * 1.18 || this.pace > 26, calm = this.slip < 0.03 && this.pace < this.best * 1.07;
-    this.ease = calm ? this.ease + 1 : 0;
-    if (this.gpu) { const lo = g === "ultra" ? 0.8 : 0.5, hi = g === "performance" ? 0.7 : 1; this.outS = clamp(over ? this.outS * 0.92 : this.ease > 8 ? this.outS * 1.03 : this.outS, lo, hi); this.scale = this.outS; this.fx.budget = 1; return; }
-    const lo = g === "ultra" ? 0.7 : g === "performance" ? 0.36 : 0.44, hi = g === "performance" ? 0.62 : 1, oLo = g === "ultra" ? 0.85 : g === "performance" ? 0.5 : 0.6, oHi = g === "performance" ? 0.8 : 1, pf = this.painter.passMs / Math.max(16, this.pace);
-    if (over) { if (this.budget > 3.5) this.budget -= 0.7; else this.outS -= 0.08; this.ease = -10; } else if (calm) { this.budget = Math.min(10, this.budget + 0.3); if (this.ease > 12) { this.outS += 0.06; this.ease = 0; } }
-    this.outS = clamp(this.outS, oLo, oHi);
-    this.scale = clamp(pf > 3.4 ? this.scale * 0.93 : pf < 2.3 ? this.scale * 1.035 : this.scale, lo, hi);
-    this.tier = this.scale > lo + 0.02 ? 0 : pf > 4.5 ? 2 : 1; this.fx.budget = [1, 0.8, 0.55][this.tier];
+  private govern(now: number, gap: number, period: number, work: number): void {
+    this.late += ((gap > period * 1.4 ? 1 : 0) - this.late) * 0.07; this.busy += (work - this.busy) * 0.1;
+    if (++this.gn < 8) return; this.gn = 0; const g = this.ui.set.gfx;
+    if (this.gpu) { this.fx.budget = this.late > 0.3 ? 0.7 : 1; return; }
+    // a picture shaded at low density gains nothing from a finer display pass
+    const lo = Math.max(g === "performance" ? 1 : 0, this.scale < 0.6 ? 2 : this.scale < 0.8 ? 1 : 0, this.bar), hi = g === "ultra" ? 1 : 2, over = this.late > 0.22 || this.busy > period * 0.74, since = now - this.sizeT;
+    if (over) { this.calm = 0; if (since > 400 && this.level < hi) { if (since < 6000) { this.bar = this.level + 1; this.barT = now; } this.level++; this.sizeT = now; this.late *= 0.4; this.busy *= 0.8; } }
+    else if (this.late < 0.06 && this.busy < period * 0.5) { if (this.bar && now - this.barT > 25000) this.bar = 0; if (++this.calm > 12 && since > 2000 && this.level > lo) { this.level--; this.sizeT = now; this.calm = 0; } }
+    else this.calm = 0;
+    this.level = clamp(this.level, Math.min(lo, hi), hi);
+    // detail: a new pass every six to eight refreshes
+    const n = this.painter.passes, pf = this.painter.passMs, goal = this.small ? 120 : 92, sLo = g === "ultra" ? 0.8 : g === "performance" ? 0.36 : 0.4, sHi = g === "performance" ? 0.7 : 1;
+    if (n !== this.seen) { this.seen = n; this.scale = clamp(pf > goal * 1.12 ? this.scale * 0.95 : pf < goal * 0.85 ? this.scale * 1.03 : this.scale, sLo, sHi); }
+    this.tier = this.late > 0.35 ? 2 : this.late > 0.18 ? 1 : 0; this.fx.budget = [1, 0.8, 0.55][this.tier];
   }
 
   private stats(): void {
     const n = performance.now(), s = this.sim; if (n - this.fpsT < 200) return;
     const f = (this.frames - this.lastS) / ((n - this.fpsT) / 1000); this.fpsT = n; this.lastS = this.frames;
-    const u: Partial<Ui> = { msl: s.msl[0], flares: s.flares[0], ammo: s.ammo[0], hull: Math.max(0, Math.round(s.hull[0])), kt: Math.round(s.ias[0] * KT), mach: s.mach[0], alt: Math.round((s.pos[1] * FT) / 100) * 100, kills: s.kills[0], down: s.st[0] !== ST.FLY, fps: this.ui.fps + (f - this.ui.fps) * 0.35, res: `${this.gpu ? this.el.gl.width : Math.round(this.VW * this.scale)} x ${this.gpu ? this.el.gl.height : Math.round(this.vh * this.scale)}` };
+    const u: Partial<Ui> = { msl: s.msl[0], flares: s.flares[0], ammo: s.ammo[0], hull: Math.max(0, Math.round(s.hull[0])), kt: Math.round(s.ias[0] * KT), mach: s.mach[0], alt: Math.round((s.pos[1] * FT) / 100) * 100, kills: s.kills[0], down: s.st[0] !== ST.FLY, fps: this.ui.fps + (f - this.ui.fps) * 0.35, res: `${this.VW} x ${this.vh}` };
     if (this.ui.roster) u.roster = this.roster();
     const old = this.ui.feed; if (old.length && n - this.lastT > 7000) u.feed = old.slice(1), (this.lastT = n);
     this.put(u);
@@ -591,7 +592,7 @@ export class Engine {
       case "hit": { const t = this.slotOf(n(2), from), by = n(5) ? this.slotOf(n(5), from) : k; if (t === 0 || (s.isHost && t > 0 && t < 9)) s.damage(t, clamp(n(3), 0, 60), by, String(a[4]), s.pos[Math.max(0, by) * 3], s.pos[Math.max(0, by) * 3 + 2]); break; }
     }
   }
-  get regions(): readonly string[] { return BIOMES; }
+  get regions(): readonly string[] { return BIOME.map((b) => b.name); }
   /** Scratch canvas factory kept here so callers need no DOM access. */
   static scratch(): Cv { return canvas(1); }
 }
