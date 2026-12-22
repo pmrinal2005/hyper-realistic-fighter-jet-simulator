@@ -8,7 +8,13 @@ import { clamp, DEG, ease, smooth, wrapW } from "./math";
 export const P = {
   C: 0, R: 3, U: 6, F: 9, FOC: 12, W: 13, H: 14, LD: 15, LC: 18, AM: 21, AG: 24, CC: 27, FR: 30, FM: 33, MI: 34, MH: 35, FG: 36,
   EX: 39, TM: 40, NI: 41, WE: 42, WI: 43, CB: 44, CT: 45, CV: 46, CD: 47, WX: 48, WZ: 49, CI: 50, ST: 51, FL: 52, FP: 53, SZ: 56, DP: 57,
-  GR: 60, CS: 61, Q: 62, FAR: 63, NL: 64, LI: 65, EM: 94, SIZE: 96,
+  GR: 60, CS: 61, Q: 62, FAR: 63, NL: 64, LI: 65, EM: 94,
+  /** Sun or moon disc: direction, radiance, moon flag. Then star rotation, overcast amount, heat shimmer in pixels. */
+  DV: 96, DC: 99, MN: 102, SA: 103, OC: 104, HH: 105,
+  /** Sharpening strength, 0..1. */
+  SH: 106,
+  /** 1 when the camera is over water. */
+  OW: 107, SIZE: 108,
 } as const;
 
 export interface SkyPack {
@@ -123,7 +129,7 @@ export class Env {
     const dir = sun.dir, look = Math.max(0, fwd[0] * dir[0] + fwd[1] * dir[1] + fwd[2] * dir[2]);
     const key = 0.2 * (lum(s.sun) * Math.max(0.16, dir[1]) + lum(s.amb));
     // Eye adaptation: closes down when looking into the sun, opens slowly after.
-    const target = clamp((0.37 / Math.pow(key + 0.0004, 0.56)) * (1 - 0.26 * Math.pow(look, 6) * (sun.useMoon ? 0 : 1) * (1 - oc)), 0.3, 13);
+    const target = clamp((0.37 / Math.pow(key + 0.0004, 0.56)) * (1 - 0.26 * Math.pow(look, 6) * (sun.useMoon ? 0 : 1) * (1 - oc)) * (1 + 0.75 * smooth(-0.55, -0.95, fwd[1]) * smooth(0.75, 0.15, dir[1])), 0.3, 15);
     this.exposure += (target - this.exposure) * (dt <= 0 ? 1 : ease(1.5, dt));
     const ex = this.exposure, dim = 1 - 0.38 * oc - 0.2 * w.storm * under;
     const g = lum(s.amb), ds = 0.7 * oc;
@@ -131,12 +137,15 @@ export class Env {
     const fl = this.flash;
     for (let k = 0; k < 3; k++) {
       p[P.LC + k] = s.sun[k] * ex * (1 - 0.3 * over);
-      p[P.AM + k] = (s.amb[k] * (1 - ds) + g * [0.97, 1, 1.04][k] * ds) * ex * dim * 1.55 + fl * [0.62, 0.68, 0.85][k];
+      p[P.AM + k] = (s.amb[k] * (1 - ds) + g * [0.97, 1, 1.04][k] * ds) * ex * dim * 1.86 + fl * [0.62, 0.68, 0.85][k];
       p[P.AG + k] = (s.sun[k] * Math.max(0, dir[1]) + s.amb[k]) * 0.16 * ex;
       p[P.CC + k] = s.cloudSun[k] * ex;
       p[P.FG + k] = (1 - 0.42 * oc - 0.24 * w.storm * under) + fl * 0.35;
       p[P.FP + k] = this.flashPos[k];
     }
+    // light bounced off bright ground fills the shadows: strongest over snow, then sand
+    const bounce = 0.4 + 1.9 * this.biome[1] + 0.7 * this.biome[2];
+    for (let k = 0; k < 3; k++) p[P.AM + k] += p[P.AG + k] * bounce;
     const hz = w.haze * (0.6 + this.humidity * 0.8);
     p[P.FR] = 5.2e-6; p[P.FR + 1] = 11.5e-6; p[P.FR + 2] = 25e-6;
     p[P.FM] = 9e-6 * hz; p[P.MI] = 4.2e-4 * w.mist + 0.6e-4 * w.rain + 1.1e-4 * w.snow; p[P.MH] = 230 + 420 * (w.rain + w.snow);
@@ -144,6 +153,10 @@ export class Env {
     p[P.WE] = w.wet; p[P.WI] = clamp(w.wind / 18, 0.1, 1);
     p[P.CB] = w.base; p[P.CT] = w.top; p[P.CV] = w.cover; p[P.CD] = 0.0125 * w.dens; p[P.WX] = this.windX; p[P.WZ] = this.windZ;
     p[P.CI] = w.cirrus; p[P.ST] = w.storm; p[P.FL] = fl; p[P.SZ] = sun.az;
+    const moon = sun.useMoon, dk = moon ? 5.5 : 70;
+    for (let k = 0; k < 3; k++) { p[P.DV + k] = dir[k]; p[P.DC + k] = s.sun[k] * ex * dk; }
+    p[P.MN] = moon ? 1 : 0; p[P.SA] = ((this.tod + this.clock * 0.0002) * 15 * DEG) % (Math.PI * 2); p[P.OC] = oc;
+    p[P.HH] = (this.biome[2] + this.biome[5] * 0.45 + this.biome[3] * 0.4) * smooth(12 * DEG, 40 * DEG, sun.el) * (1 - over) * 1.1;
     p[P.EM] = p[P.NI] > 0.03 || this.biome[6] > 0.01 ? 1 : 0;
     const tr = this.biome[4], as = this.biome[6], tp = this.biome[0];
     p[P.DP] = 0.0035 + tp * 0.004; p[P.DP + 1] = 0.017 + tr * 0.02 + tp * 0.006 - as * 0.007; p[P.DP + 2] = 0.03 + tr * 0.026 - tp * 0.006 - as * 0.012;

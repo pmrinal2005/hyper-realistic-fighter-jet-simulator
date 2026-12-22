@@ -76,7 +76,7 @@ class Builder {
         this.u.push(U, V);
         this.t.push(mat, pt, wt ? wt((k % (nu + 1)) / nu, ((k / (nu + 1)) | 0) / nv) : 0);
       }
-      const L = this.tris[pt];
+      const L = this.tris[Math.floor(pt + 0.001)]; // mirrored parts carry a tiny offset so part 0 stays truthy
       for (let k = 0; k < T.length; k += 3) { if (sg * m > 0) L.push(o + T[k], o + T[k + 1], o + T[k + 2]); else L.push(o + T[k], o + T[k + 2], o + T[k + 1]); }
     }
     void base;

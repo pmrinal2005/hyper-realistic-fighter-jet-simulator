@@ -1,0 +1,112 @@
+// Procedural sprite textures, painted once at start-up. Everything is a smooth
+// analytic falloff, so sprites stay clean at any size. No image assets.
+import { clamp, mulberry, smooth } from "./math";
+
+export type Cv = HTMLCanvasElement;
+export function canvas(w: number, h = w): Cv { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+export function ctx2d(c: Cv): CanvasRenderingContext2D { return c.getContext("2d")!; }
+
+function paint(w: number, h: number, f: (u: number, v: number, o: number[]) => void): Cv {
+  const c = canvas(w, h), g = ctx2d(c), im = g.createImageData(w, h), d = im.data, o = [1, 1, 1, 0];
+  for (let y = 0, k = 0; y < h; y++) for (let x = 0; x < w; x++, k += 4) {
+    o[0] = o[1] = o[2] = 1; o[3] = 0;
+    f((x + 0.5) / w, (y + 0.5) / h, o);
+    for (let i = 0; i < 4; i++) d[k + i] = clamp(o[i], 0, 1) * 255;
+  }
+  g.putImageData(im, 0, 0);
+  return c;
+}
+const ga = (x: number, w: number) => Math.exp(-(x / w) * (x / w));
+
+/** Cell edge of the smoke and fire sheets (4 x 2 variants). */
+export const PUFF = 96;
+/** Billows built from overlapping spheres, lit from above. hot = flame interior instead. */
+function puffs(seed: number, blobs: number, hot: boolean): Cv {
+  const r = mulberry(seed), sets: number[][] = [];
+  for (let k = 0; k < 8; k++) {
+    const b: number[] = [];
+    for (let i = 0; i < blobs; i++) { const a = r() * 6.283, q = Math.sqrt(r()) * 0.6; b.push(Math.cos(a) * q, Math.sin(a) * q, (hot ? 0.12 : 0.17) + r() * 0.25); }
+    sets.push(b);
+  }
+  return paint(PUFF * 4, PUFF * 2, (u, v, o) => {
+    const cx = Math.min(3, (u * 4) | 0), cy = Math.min(1, (v * 2) | 0), x = (u * 4 - cx) * 2 - 1, y = (v * 2 - cy) * 2 - 1, b = sets[cy * 4 + cx];
+    let den = 0, sh = 0, w = 0;
+    for (let i = 0; i < b.length; i += 3) {
+      const dx = (x - b[i]) / b[i + 2], dy = (y - b[i + 1]) / b[i + 2], d = dx * dx + dy * dy;
+      if (d >= 1) continue;
+      const z = Math.sqrt(1 - d), k = z * z;
+      den += k * 0.7; w += k; sh += k * (0.5 + 0.5 * (z * 0.45 - dy * 0.72 - dx * 0.34));
+    }
+    const l = w > 0 ? sh / w : 0.5, e = smooth(1, 0.5, Math.hypot(x, y)), s = hot ? 0.45 + 0.6 * Math.min(1, den * 0.55) : 0.5 + 0.5 * clamp(l * 1.15, 0, 1);
+    o[0] = o[1] = o[2] = s; o[3] = (1 - Math.exp(-den * (hot ? 1.3 : 1.7))) * e;
+  });
+}
+
+/** Planform silhouette, softened. Covers +-12 m around the body origin. */
+function planform(blur: number): Cv {
+  const c = canvas(128), g = ctx2d(c), k = 128 / 24, half = [[0, -9.7], [0.9, -6], [1.2, -4.4], [1.95, -1.6], [6.75, 3.05], [6.75, 4.5], [1.95, 5.05], [1.8, 5.9], [4.35, 7.55], [4.35, 8.9], [1.5, 8.3], [0.8, 8.2], [0, 7.5]];
+  g.shadowColor = "#000"; g.shadowBlur = blur; g.shadowOffsetX = 500;
+  g.translate(64 - 500, 64); g.scale(k, k); g.beginPath();
+  half.forEach(([x, z], i) => (i ? g.lineTo(x, z) : g.moveTo(x, z)));
+  for (let i = half.length - 1; i >= 0; i--) g.lineTo(-half[i][0], half[i][1]);
+  g.closePath(); g.fill();
+  return c;
+}
+
+export class Art {
+  readonly smoke = puffs(11, 17, false);
+  readonly fire = puffs(29, 24, true);
+  readonly glow = paint(128, 128, (u, v, o) => { const r = Math.hypot(u * 2 - 1, v * 2 - 1); o[3] = (0.42 * ga(r, 0.36) + 0.58 * ga(r, 0.13)) * smooth(1, 0.62, r); });
+  /** Four-point diffraction star. */
+  readonly glint = paint(128, 128, (u, v, o) => { const x = Math.abs(u * 2 - 1), y = Math.abs(v * 2 - 1), e = smooth(1, 0.3, Math.max(x, y)); o[3] = (ga(x, 0.018) * Math.exp(-y * 5) + ga(y, 0.018) * Math.exp(-x * 5) + ga(Math.hypot(x, y), 0.09)) * e; });
+  /** Burner plume, nozzle at u = 0, with Mach diamonds. */
+  readonly flame = paint(256, 64, (u, v, o) => {
+    const y = Math.abs(v * 2 - 1), R = 0.74 * Math.pow(1 - u, 0.5) + 0.015, e = Math.exp(-((y / R) ** 2) * 2.4), core = Math.exp(-((y / (R * 0.45)) ** 2) * 2), f = Math.pow(1 - u, 1.35);
+    let d = 0;
+    for (let i = 0; i < 6; i++) d += ga(u - 0.07 - i * 0.125, 0.026 + i * 0.002) * ga(y, 0.3 * Math.pow(1 - u, 0.7) + 0.02) * (1 - i * 0.13);
+    const k = core * f;
+    o[0] = 0.62 + 0.38 * Math.min(1, k * 1.4 + d + (1 - y) * 0.3); o[1] = 0.36 + 0.5 * k + 0.6 * d; o[2] = 0.42 * smooth(0.4, 0, u) + 0.12 + 0.5 * k + 0.75 * d;
+    o[3] = Math.min(1, e * f * 0.5 + k * 0.55 + d * 0.95) * smooth(1, 0.86, y);
+  });
+  readonly shell = paint(192, 192, (u, v, o) => { const r = Math.hypot(u * 2 - 1, v * 2 - 1); o[3] = r > 1 ? 0 : ga(r - 0.9, 0.035) * 0.9 + 0.16 * smooth(0.35, 0.9, r) * smooth(1, 0.9, r); });
+  readonly foam = paint(192, 192, (u, v, o) => {
+    const x = u * 2 - 1, y = v * 2 - 1, r = Math.hypot(x, y), a = Math.atan2(y, x), n = 0.5 + 0.25 * Math.sin(a * 13 + 4 * Math.sin(a * 5)) + 0.25 * Math.sin(a * 29 + r * 21);
+    o[3] = r > 1 ? 0 : (ga(r - 0.86, 0.05 + 0.04 * n) * (0.55 + 0.45 * n) + 0.42 * ga(r - 0.6, 0.06) * n + 0.2 * ga(r - 0.34, 0.12) * n) * smooth(1, 0.94, r);
+  });
+  /** Soft annulus: dust rings and the transonic cone. */
+  readonly disc = paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, r = Math.hypot(x, y), a = Math.atan2(y, x); o[3] = smooth(0.12, 0.72, r) * smooth(1, 0.76, r) * (0.8 + 0.12 * Math.sin(a * 5) + 0.08 * Math.sin(a * 11 + 1)); });
+  readonly crater = paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, a = Math.atan2(y, x), r = Math.hypot(x, y) * (1.08 + 0.13 * Math.sin(a * 7) + 0.09 * Math.sin(a * 17 + 2)); o[0] = 0.07; o[1] = 0.06; o[2] = 0.05; o[3] = 0.88 * smooth(1, 0.3, r); });
+  readonly ember = paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, a = Math.atan2(y, x), r = Math.hypot(x, y); o[0] = 1; o[1] = 0.36; o[2] = 0.08; o[3] = ga(r - 0.4 - 0.05 * Math.sin(a * 9), 0.07) * (0.55 + 0.45 * Math.sin(a * 23 + 3 * Math.sin(a * 7))) + 0.35 * ga(r, 0.3); });
+  readonly trench = paint(32, 128, (u, v, o) => { const x = Math.abs(u * 2 - 1) * (1.05 + 0.12 * Math.sin(v * 41)); o[0] = 0.08; o[1] = 0.065; o[2] = 0.05; o[3] = 0.85 * smooth(1, 0.35, x) * smooth(0, 0.14, v) * smooth(1, 0.86, v); });
+  readonly shadowNear = planform(4);
+  readonly shadowFar = planform(13);
+  /** Condensation sheet, streaked along the flow. */
+  readonly sheet = paint(64, 96, (u, v, o) => { const x = Math.abs(u * 2 - 1); o[3] = smooth(1, 0.2, x) * smooth(0, 0.2, v) * smooth(1, 0.35, v) * (0.66 + 0.2 * Math.sin(u * 31) + 0.14 * Math.sin(u * 67 + v * 5)); });
+  /** Kelvin wake, apex at the top edge. */
+  readonly wake = paint(128, 128, (u, v, o) => { const x = Math.abs(u * 2 - 1), n = 0.7 + 0.3 * Math.sin(v * 46 - x * 9); o[3] = (ga(x - v * 0.86, 0.03 + v * 0.07) * 0.85 * n + ga(x, 0.05 + v * 0.13) * 0.55) * Math.pow(1 - v, 0.9) * smooth(0, 0.05, v) * smooth(1, 0.9, x); });
+  /** Rim light and highlight of a bead on the canopy. */
+  readonly bead = paint(48, 48, (u, v, o) => {
+    const x = u * 2 - 1, y = v * 2 - 1, r = Math.hypot(x, y), hi = ga(Math.hypot(x + 0.34, y + 0.4), 0.2), lo = smooth(0.62, 0.92, r) * smooth(1, 0.93, r);
+    const dark = lo * smooth(0.25, -0.5, y);
+    o[0] = o[1] = o[2] = hi + lo * smooth(-0.2, 0.8, y) > dark ? 1 : 0.05; o[3] = r > 1 ? 0 : Math.max(hi * 0.95, lo * (0.25 + 0.4 * Math.abs(y)));
+  });
+  /** Edge darkening, stretched over the whole view for greyout, redout and mist. */
+  readonly edge = paint(64, 40, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1; o[3] = smooth(0.34, 1.16, Math.sqrt(x * x + y * y)); });
+}
+
+/** Multiplied colour variants of a sheet, keyed by a 12-bit colour. */
+export class Tint {
+  private m = new Map<number, Cv>();
+  constructor(private base: Cv) {}
+  get(r: number, g: number, b: number): Cv {
+    const k = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4), hit = this.m.get(k);
+    if (hit) return hit;
+    if (this.m.size > 90) this.m.clear();
+    const e = canvas(this.base.width, this.base.height), x = ctx2d(e), q = (v: number) => Math.min(255, ((v >> 4) << 4) + 8);
+    x.drawImage(this.base, 0, 0);
+    x.globalCompositeOperation = "multiply"; x.fillStyle = `rgb(${q(r)},${q(g)},${q(b)})`; x.fillRect(0, 0, e.width, e.height);
+    x.globalCompositeOperation = "destination-in"; x.drawImage(this.base, 0, 0);
+    this.m.set(k, e);
+    return e;
+  }
+}

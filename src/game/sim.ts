@@ -532,6 +532,27 @@ export class Sim {
     this.deaths[i]++;
     if (by >= 0 && by !== i) { this.kills[by]++; this.hooks.feed(`${this.label(by)} ▸ ${this.label(i)}${why === "missile" ? "  missile" : why === "gun" ? "  guns" : ""}`, by === 0 ? "#7dffb0" : i === 0 ? "#ff6b6b" : undefined); if (by === 0) { this.killT = 0; this.hooks.sound("confirm", 0, 0, 0); } }
     if (i === 0) { this.shake = 1.4; this.hooks.net(["die", by >= 0 ? this.netId[by] : 0, s, why]); }
+    else if (this.isHost && this.online && this.kind[i] === KIND.BOT) this.hooks.net(["bdie", this.netId[i], by >= 0 ? this.netId[by] : 0, s, why]);
+  }
+  /** Announces a detonation: 0 mid-air, 1 ground, 2 water. */
+  private tell(i: number, type: number): void {
+    if (i === 0) this.hooks.net(["boom", type]);
+    else if (this.isHost && this.online && this.kind[i] === KIND.BOT) this.hooks.net(["bboom", this.netId[i], type]);
+  }
+  /** Replays a detonation reported by the machine that owns the aircraft. */
+  netBoom(i: number, type: number): void {
+    if (this.st[i] === ST.OFF || this.st[i] === ST.DEAD) return;
+    if (this.st[i] === ST.FLY) this.st[i] = ST.DYING;
+    this.normal(this.pos[i * 3], this.pos[i * 3 + 2]);
+    if (type === 1) this.groundImpact(i); else if (type === 2) this.waterPlunge(i); else this.blast(i, 0.95);
+  }
+  /** Shifts the whole scene by a multiple of the world size, keeping coordinates small on long flights. */
+  rebase(dx: number, dz: number): void {
+    const mv = (a: Float64Array | Float32Array, st: number, live = -1) => { for (let o = 0; o < a.length; o += st) { if (live >= 0 && a[o + live] <= 0) continue; a[o] += dx; a[o + 2] += dz; } };
+    mv(this.pos, 3); mv(this.ppos, 3); mv(this.rpos, 3); mv(this.bul, BS, 6); mv(this.mis, MS, MF.LIVE); mv(this.flr, FS, 6); mv(this.deb, DS, 14);
+    for (let o = 0; o < this.mis.length; o += MS) { this.mis[o + MF.P] += dx; this.mis[o + MF.P + 2] += dz; }
+    const f = this.fx; mv(f.p, 18, 6); mv(f.rings, 12, 8); mv(f.scars, 10, 9); mv(f.lights, 9, 7);
+    for (let o = 0; o < f.trails.length; o += 4) if (f.trails[o] !== 0 || f.trails[o + 2] !== 0) { f.trails[o] += dx; f.trails[o + 2] += dz; }
   }
 
   private eject(i: number): void {
@@ -580,7 +601,7 @@ export class Sim {
     this.breakup(i, 0, 1, 0, 0.7);
     this.hooks.sound("explode", p[a], p[a + 1], p[a + 2]);
     if (this.near(i) < 700) this.shake = Math.max(this.shake, 1.1);
-    if (i === 0) this.hooks.net(["boom", 0]);
+    this.tell(i, 0);
     this.endLife(i, i === 0 ? 2.2 : 6);
   }
   private crashed(i: number, why: string): void {
@@ -596,7 +617,7 @@ export class Sim {
     this.hooks.sound("explode", p[a], g, p[a + 2], 1.3);
     if (this.near(i) < 1200) this.shake = Math.max(this.shake, 1.6);
     p[a + 1] = g + 2;
-    if (i === 0) this.hooks.net(["boom", 1]);
+    this.tell(i, 1);
     this.endLife(i, i === 0 ? 3 : 7);
   }
   private startSkid(i: number): void {
@@ -658,7 +679,7 @@ export class Sim {
     this.hooks.sound("splash", p[a], 0, p[a + 2], 1.4);
     if (this.near(i) < 1000) this.shake = Math.max(this.shake, 1.2);
     p[a + 1] = 1.5;
-    if (i === 0) this.hooks.net(["boom", 2]);
+    this.tell(i, 2);
     this.endLife(i, i === 0 ? 3 : 7);
   }
 
@@ -769,7 +790,7 @@ export class Sim {
     M[o + MF.AGE] = 0; M[o + MF.LIVE] = 1; M[o + MF.OWN] = i; M[o + MF.TGT] = tgt; M[o + MF.FL] = -1; M[o + MF.LOST] = tgt < 0 ? 1 : 0; M[o + MF.ID] = id || (this.mid = (this.mid % 60000) + 1);
     this.fx.add(PT.GLOW, M[o], M[o + 1], M[o + 2], this.vel[a], this.vel[a + 1], this.vel[a + 2], 0.18, 5, 12, 1, 0.75, 0.4, 1);
     this.hooks.sound("launch", M[o], M[o + 1], M[o + 2]);
-    if (i === 0) { this.calm = 0; this.hooks.net(["msl", M[o + MF.ID], tgt >= 0 ? this.netId[tgt] : 0]); } else if (this.isHost && this.online) this.hooks.net(["bmsl", this.netId[i], tgt >= 0 ? (tgt === 0 ? -1 : this.netId[tgt]) : 0]);
+    if (i === 0) { this.calm = 0; this.hooks.net(["msl", M[o + MF.ID], tgt >= 0 ? this.netId[tgt] : 0]); } else if (this.isHost && this.online && this.kind[i] === KIND.BOT) this.hooks.net(["bmsl", this.netId[i], tgt >= 0 ? (tgt === 0 ? -1 : this.netId[tgt]) : 0]);
     return true;
   }
 
@@ -788,7 +809,7 @@ export class Sim {
       this.flr[o + 6] = 3.4 + Math.random() * 0.7; this.flr[o + 7] = i;
     }
     this.hooks.sound("flare", this.pos[a], this.pos[a + 1], this.pos[a + 2]);
-    if (i === 0) this.hooks.net(["flr"]); else if (this.isHost && this.online) this.hooks.net(["bflr", this.netId[i]]);
+    if (i === 0) this.hooks.net(["flr"]); else if (this.isHost && this.online && this.kind[i] === KIND.BOT) this.hooks.net(["bflr", this.netId[i]]);
     return true;
   }
   barrelRoll(i: number, dir: number): void {

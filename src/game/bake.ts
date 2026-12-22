@@ -181,15 +181,17 @@ export function makeWaves(): Int32Array {
 }
 
 // ── clouds ───────────────────────────────────────────────────────────────────
-export const CN = 256; // horizontal cells per cloud tile
+export const CF = 512; // horizontal cells per tile of the rendered cloud field
+export const CN = 256; // and of the half-resolution copy used for lighting
 export const CH = 24; // vertical layers
 export const CTILE = WORLD / 2;
 export const LN = 128; // light volume resolution
 export const CGAIN = 7.5;
 
-export function makeCloudField(seed: number): Uint8Array {
+/** Billowing density field for rows [j0, j1), so several workers can share the job. */
+export function makeCloudField(seed: number, j0 = 0, j1 = CF): Uint8Array {
   const nz = new TileNoise(seed ^ 0x2545f491), rnd = mulberry(seed ^ 0x77);
-  const P = new Uint8Array(512), V = new Uint8Array(CN * CN * CH);
+  const P = new Uint8Array(512), V = new Uint8Array(CF * (j1 - j0) * CH);
   for (let i = 0; i < 256; i++) P[i] = i;
   for (let i = 255; i > 0; i--) { const j = (rnd() * (i + 1)) | 0, t = P[i]; P[i] = P[j]; P[j] = t; }
   for (let i = 0; i < 256; i++) P[256 + i] = P[i];
@@ -208,14 +210,14 @@ export function makeCloudField(seed: number): Uint8Array {
     const t = p + v * (q - p);
     return t + w * (r + v * (s - r) - t);
   };
-  for (let z = 0; z < CN; z++) for (let x = 0; x < CN; x++) {
-    const u = x / CN, v = z / CN;
+  for (let z = j0; z < j1; z++) for (let x = 0; x < CF; x++) {
+    const u = x / CF, v = z / CF;
     const wu = u + nz.n(u * 7, v * 7, 7, 5) * 0.02, wv = v + nz.n(u * 7, v * 7, 7, 6) * 0.02;
     const c2 = 0.5 + 0.62 * nz.fbm(wu, wv, 6, 4, 1) + 0.22 * nz.n(u * 3, v * 3, 3, 2);
     for (let y = 0; y < CH; y++) {
       const h = y * 0.105;
-      const b = Math.abs(n3(u * 16, h * 1.3, v * 16, 16, 0)) * 0.5 + Math.abs(n3(u * 34, h * 2.7, v * 34, 34, 60)) * 0.32 + Math.abs(n3(u * 70, h * 5.2, v * 70, 70, 120)) * 0.2;
-      V[(z * CN + x) * CH + y] = clamp((c2 - (b - 0.2) * 0.62) * 255, 0, 255);
+      const b = Math.abs(n3(u * 16, h * 1.3, v * 16, 16, 0)) * 0.5 + Math.abs(n3(u * 34, h * 2.7, v * 34, 34, 60)) * 0.32 + Math.abs(n3(u * 70, h * 5.2, v * 70, 70, 120)) * 0.2 + Math.abs(n3(u * 142, h * 6.4, v * 142, 142, 180)) * 0.12;
+      V[((z - j0) * CF + x) * CH + y] = clamp((c2 - (b - 0.225) * 0.62) * 255, 0, 255);
     }
   }
   return V;
