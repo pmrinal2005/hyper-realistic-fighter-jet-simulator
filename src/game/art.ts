@@ -1,5 +1,6 @@
 // Procedural sprite textures, painted once at start-up. Everything is a smooth
 // analytic falloff, so sprites stay clean at any size. No image assets.
+import { BURNERS, JETS } from "./hangar";
 import { clamp, mulberry, smooth } from "./math";
 
 export type Cv = HTMLCanvasElement;
@@ -43,8 +44,8 @@ function puffs(seed: number, blobs: number, hot: boolean): Cv {
 }
 
 /** Planform silhouette, softened. Covers +-12 m around the body origin. */
-function planform(blur: number): Cv {
-  const c = canvas(128), g = ctx2d(c), k = 128 / 24, half = [[0, -9.7], [0.9, -6], [1.2, -4.4], [1.95, -1.6], [6.75, 3.05], [6.75, 4.5], [1.95, 5.05], [1.8, 5.9], [4.35, 7.55], [4.35, 8.9], [1.5, 8.3], [0.8, 8.2], [0, 7.5]];
+function planform(half: [number, number][], blur: number): Cv {
+  const c = canvas(128), g = ctx2d(c), k = 128 / 24;
   g.shadowColor = "#000"; g.shadowBlur = blur; g.shadowOffsetX = 500;
   g.translate(64 - 500, 64); g.scale(k, k); g.beginPath();
   half.forEach(([x, z], i) => (i ? g.lineTo(x, z) : g.moveTo(x, z)));
@@ -61,15 +62,16 @@ export class Art {
   readonly ribbon = paint(32, 32, (u, v, o) => { const y = Math.abs(v * 2 - 1); o[3] = ga(y, 0.42) * smooth(1, 0.7, y) * smooth(0, 0.14, u) * smooth(1, 0.86, u); });
   /** Four-point diffraction star. */
   readonly glint = paint(128, 128, (u, v, o) => { const x = Math.abs(u * 2 - 1), y = Math.abs(v * 2 - 1), e = smooth(1, 0.3, Math.max(x, y)); o[3] = (ga(x, 0.018) * Math.exp(-y * 5) + ga(y, 0.018) * Math.exp(-x * 5) + ga(Math.hypot(x, y), 0.09)) * e; });
-  /** Burner plume, nozzle at u = 0, with Mach diamonds. */
-  readonly flame = paint(256, 64, (u, v, o) => {
-    const y = Math.abs(v * 2 - 1), R = 0.74 * Math.pow(1 - u, 0.5) + 0.015, e = Math.exp(-((y / R) ** 2) * 2.4), core = Math.exp(-((y / (R * 0.45)) ** 2) * 2), f = Math.pow(1 - u, 1.35);
-    let d = 0;
-    for (let i = 0; i < 6; i++) d += ga(u - 0.07 - i * 0.125, 0.026 + i * 0.002) * ga(y, 0.3 * Math.pow(1 - u, 0.7) + 0.02) * (1 - i * 0.13);
-    const k = core * f;
-    o[0] = 0.62 + 0.38 * Math.min(1, k * 1.4 + d + (1 - y) * 0.3); o[1] = 0.36 + 0.5 * k + 0.6 * d; o[2] = 0.42 * smooth(0.4, 0, u) + 0.12 + 0.5 * k + 0.75 * d;
-    o[3] = Math.min(1, e * f * 0.5 + k * 0.55 + d * 0.95) * smooth(1, 0.86, y);
-  });
+  /** Burner plume in one of the exhaust styles: nozzle at u = 0, a hot core, Mach diamonds that fade downstream, a coloured rim. */
+  flame(style: number): Cv {
+    return (this.plumes[style] ??= paint(256, 64, (u, v, o) => {
+      const b = BURNERS[style], y = Math.abs(v * 2 - 1), R = 0.74 * Math.pow(1 - u, 0.5) + 0.015, e = Math.exp(-((y / R) ** 2) * 2.4), f = Math.pow(1 - u, 1.35), k = Math.exp(-((y / (R * 0.45)) ** 2) * 2) * f, edge = smooth(0.35, 0.95, y / R) * smooth(0.75, 0.05, u);
+      let d = 0; for (let i = 0; i < 7; i++) { const c = 0.06 + i * 0.112, w = 0.3 * Math.pow(1 - u, 0.7) + 0.02, l = Math.abs(u - c) / 0.05 + y / w; d += (ga(u - c, 0.022 + i * 0.002) * ga(y, w) * 0.75 + Math.max(0, 1 - l) * 0.6) * (1 - i * 0.115); }
+      const hot = Math.min(1, k * 1.15 + d); for (let i = 0; i < 3; i++) { const body = b.body[i] + (b.rim[i] - b.body[i]) * edge; o[i] = body + (b.core[i] - body) * hot; }
+      o[3] = Math.min(1, e * f * 0.5 + k * 0.55 + d * 0.95) * smooth(1, 0.86, y);
+    }));
+  }
+  private plumes: Cv[] = [];
   readonly shell = paint(192, 192, (u, v, o) => { const r = Math.hypot(u * 2 - 1, v * 2 - 1); o[3] = r > 1 ? 0 : ga(r - 0.9, 0.035) * 0.9 + 0.16 * smooth(0.35, 0.9, r) * smooth(1, 0.9, r); });
   readonly foam = paint(192, 192, (u, v, o) => {
     const x = u * 2 - 1, y = v * 2 - 1, r = Math.hypot(x, y), a = Math.atan2(y, x), n = 0.5 + 0.25 * Math.sin(a * 13 + 4 * Math.sin(a * 5)) + 0.25 * Math.sin(a * 29 + r * 21);
@@ -80,8 +82,8 @@ export class Art {
   readonly crater = paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, a = Math.atan2(y, x), r = Math.hypot(x, y) * (1.08 + 0.13 * Math.sin(a * 7) + 0.09 * Math.sin(a * 17 + 2)); o[0] = 0.07; o[1] = 0.06; o[2] = 0.05; o[3] = 0.88 * smooth(1, 0.3, r); });
   readonly ember = paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, a = Math.atan2(y, x), r = Math.hypot(x, y); o[0] = 1; o[1] = 0.36; o[2] = 0.08; o[3] = ga(r - 0.4 - 0.05 * Math.sin(a * 9), 0.07) * (0.55 + 0.45 * Math.sin(a * 23 + 3 * Math.sin(a * 7))) + 0.35 * ga(r, 0.3); });
   readonly trench = paint(32, 128, (u, v, o) => { const x = Math.abs(u * 2 - 1) * (1.05 + 0.12 * Math.sin(v * 41)); o[0] = 0.08; o[1] = 0.065; o[2] = 0.05; o[3] = 0.85 * smooth(1, 0.35, x) * smooth(0, 0.14, v) * smooth(1, 0.86, v); });
-  readonly shadowNear = planform(4);
-  readonly shadowFar = planform(13);
+  shadow(jet: number, far: boolean): Cv { const k = jet * 2 + (far ? 1 : 0); return (this.shades[k] ??= planform(JETS[jet].plan, far ? 13 : 4)); }
+  private shades: Cv[] = [];
   /** Condensation sheet, streaked along the flow. */
   readonly sheet = paint(64, 96, (u, v, o) => { const x = Math.abs(u * 2 - 1); o[3] = smooth(1, 0.2, x) * smooth(0, 0.2, v) * smooth(1, 0.35, v) * (0.66 + 0.2 * Math.sin(u * 31) + 0.14 * Math.sin(u * 67 + v * 5)); });
   /** Kelvin wake, apex at the top edge. */

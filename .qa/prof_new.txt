@@ -1,0 +1,44 @@
+MAIN
+ 37.3%  (program):-1:-1
+ 17.5%  wasm-function[10]:0:34456
+ 15.5%  (idle):-1:-1
+  5.8%  putImageData:-1:-1
+  5.4%  wasm-function[11]:0:41869
+  3.7%  wasm-function[5]:0:25456
+  1.9%  (garbage collector):-1:-1
+  1.4%  fillText:-1:-1
+  1.0%  txt:125:7112
+  0.8%  put:125:238457
+  0.8%  drawImage:-1:-1
+  0.7%  draw:125:312661
+  0.6%  draw:125:279796
+  0.5%  step:17:127705
+  0.5%  getContext:-1:-1
+  0.3%  font:125:7822
+  0.3%  step:17:106730
+  0.3%  postMessage:-1:-1
+  0.2%  draw:125:7887
+  0.2%  streaks:125:292253
+  0.2%  jets:125:257543
+  0.2%  measure:125:318119
+  0.2%  requestAnimationFrame:-1:-1
+  0.2%  w.onmessage:18:696
+  0.2%  decals:125:290129
+  0.2%  loop:125:312356
+WORKER 0
+ 27.3%  wasm-function[0]:0:376
+ 14.1%  wasm-function[23]:0:64215
+ 11.3%  wasm-function[14]:0:49545
+  9.9%  (idle):-1:-1
+  8.4%  wasm-function[1]:0:16023
+  7.6%  wasm-function[21]:0:61276
+  4.5%  wasm-function[2]:0:19611
+  2.7%  createImageBitmap:-1:-1
+  1.6%  wasm-function[20]:0:60021
+  1.5%  draw:0:329749
+  1.1%  wasm-function[7]:0:30167
+  0.9%  finish:0:280406
+  0.9%  begin:0:272949
+  0.8%  (garbage collector):-1:-1
+WORKER 1
+100.0%  (idle):-1:-1

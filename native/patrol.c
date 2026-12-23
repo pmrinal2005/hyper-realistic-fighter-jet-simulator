@@ -7,7 +7,9 @@
 // parallax by depth, so motion never waits for shading.
 typedef unsigned char u8; typedef signed char i8; typedef unsigned short u16; typedef unsigned int u32;
 typedef float f4 __attribute__((vector_size(16)));
+typedef float f4_u __attribute__((vector_size(16), aligned(4)));
 typedef int i4 __attribute__((vector_size(16)));
+typedef int i4_u __attribute__((vector_size(16), aligned(4)));
 typedef short s8 __attribute__((vector_size(16)));
 typedef unsigned short us8 __attribute__((vector_size(16)));
 typedef unsigned char b16 __attribute__((vector_size(16)));
@@ -110,6 +112,7 @@ typedef unsigned char b16 __attribute__((vector_size(16)));
 #define I_RAYS 121
 #define I_BH 122
 #define I_FLT 123
+#define I_PITCH 122
 #define I_W1 124
 #define I_W2 125
 #define I_WY 126
@@ -293,7 +296,7 @@ static int march(Ctx* c, float sA, float cA, int r0, int r1) {
   for (int g = 0; g < 130; g++) { if (CY + sC * d0 <= MAXAT(d0)) break; d0 += 384.f; if (d0 > far) break; }
   d0 -= 384.f;
   int k = d0 < 2.5f ? 0 : kInv[mini(1023, (int)(sqrf(d0) * 4.6f))], lvl = -1, sh = 11, mk = 2047, first = 1, vis = 0, nE = 0, wP = 0;
-  const u16* hL = 0; float isc = 1, off = 0, sP = 0, iP = 0;
+  const u16* hL = 0; float isc = 1, off = 0, sP = 0, iP = 0; const i8* WN = PTR(i8, I_WISP); const float bx = CX * (1 / 3.4f) + 65536, bz = CZ * (1 / 3.4f) + 65536, bA = sA * (1 / 3.4f), bC = cA * (1 / 3.4f);
 #define EDGE() { vis = 0; if (nE < 128) { float v = sP > 1 ? 2 - 1 / sP : sP < -1 ? -2 - 1 / sP : sP; eRow[nE] = r - 1; eFr[nE++] = (v + 2) * vS - (r - 1); } }
   for (; k < K; k++) {
     if (lev[k] != lvl) { lvl = lev[k]; hL = PTR(u16, I_HM + lvl); sh = LOGN - lvl; mk = (1 << sh) - 1; isc = 1.f / (1 << lvl); off = ((1 << lvl) - 1) * 0.5f; }
@@ -301,6 +304,7 @@ static int march(Ctx* c, float sA, float cA, int r0, int r1) {
     const int x0 = ix & mk, x1 = (ix + 1) & mk, y0 = iy & mk, y1 = (iy + 1) & mk, ra = ((y0 & -4) << sh) | ((y0 & 3) << 3), rb = ((y1 & -4) << sh) | ((y1 & 3) << 3), ca = ((x0 & -8) << 2) | (x0 & 7), cc = ((x1 & -8) << 2) | (x1 & 7);
     const float h0 = hL[ra | ca], h1 = hL[rb | ca], h2 = hL[ra | cc], t0 = h0 + (h2 - h0) * fx, t1 = h1 + (hL[rb | cc] - h1) * fx;
     float y = (t0 + (t1 - t0) * fy) * HS - HO; const int wat = y < 0; if (wat) y = 0;
+    else if (lvl == 0 && dist[k] < 1500) { const float D = dist[k], st = minf(absf(h2 - h0) + absf(h1 - h0), 420) - 26; if (st > 0) y += (WN[(((int)(bz - bC * D) & 255) << 8) | ((int)(bx + bA * D) & 255)] + 0.4f * WN[(((int)((bz - bC * D) * 3.1f) & 255) << 8) | ((int)((bx + bA * D) * 3.1f) & 255)]) * st * minf(1, (1500 - D) * 0.0014f) * 5.2e-5f; }
     const float iD = invD[k], s = (y - camK[k]) * iD;
     if (s < sC) {
       if (vis) EDGE();
@@ -680,41 +684,67 @@ IN int bil(const int* A, const int* C, int fu, int fv) {
   const int w3 = fu * fv, w2 = (fu << 4) - w3, w1 = (fv << 4) - w3, w0 = 256 - w1 - w2 - w3, e = A[0], g = A[1], h = C[0], k = C[1];
   return 0xff000000 | (((u32)((e & M) * w0 + (g & M) * w1 + (h & M) * w2 + (k & M) * w3) >> 8) & M) | ((((e & 0xff00) >> 8) * w0 + ((g & 0xff00) >> 8) * w1 + ((h & 0xff00) >> 8) * w2 + ((k & 0xff00) >> 8) * w3) & 0xff00);
 }
+/* The page keeps the pass row by row: neighbours on screen are then neighbours in memory for any ordinary bank angle. Texel (u, v) is pol[v * pitch + u]; past the last column of a full circle the first one is repeated. */
 #ifdef __wasm_simd128__
 /** Two weighted texel pairs of one sample; JOIN adds the pairs of two samples. */
-#define TAKE(m, u, v) { int iu = (u) >> 16, C = stride; if (pole) { while (iu >= nC) iu -= nC; if (iu + 1 == nC) C = -iu * stride; } const int* P = pol + iu * stride + ((v) >> 16); const v128_t s = wasm_v128_load64_lane(P + C, wasm_v128_load64_zero(P), 1), *w = (const v128_t*)(WT + ((((v) >> 7) & 480) | (((u) >> 11) & 30))); m = wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(s), w[0]), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(s), w[1])); }
+#define PICK(m, P, wo) { const int* p_ = (P); const v128_t s = wasm_v128_load64_lane(p_ + pitch, wasm_v128_load64_zero(p_), 1), *w = (const v128_t*)((const u8*)WT + (int)(wo)); m = wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(s), w[0]), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(s), w[1])); }
+#define TAKE(m, u, v) { int iu = (u) >> 16; if (pole) while (iu >= nC) iu -= nC; PICK(m, pol + ((v) >> 16) * pitch + iu, (((((u) >> 8) & 240) | (((v) >> 12) & 15)) << 5)) }
 #define JOIN(a, b) wasm_i16x8_add(wasm_i64x2_shuffle(a, b, 0, 2), wasm_i64x2_shuffle(a, b, 1, 3))
 #endif
-IN void cell(const int* pol, const s8* WT, int stride, int nC, int pole, int* out, int W, int xb, int xe, int yb, int ye, int ua, int ub, int uc, int ud, int va, int vb, int vc, int vd) {
-  for (int y = yb; y < ye; y++) {
-    const int t = y - yb, us = ua + ((uc - ua) >> 3) * t, vs = va + ((vc - va) >> 3) * t, ue = ub + ((ud - ub) >> 3) * t, vf = vb + ((vd - vb) >> 3) * t, du = (ue - us) >> 3, dv = (vf - vs) >> 3; int u = us, v = vs, *q = out + y * W + xb, x = xb;
+IN void cell(const int* pol, const s8* WT, int pitch, int nC, int pole, int* out, int W, int xb, int xe, int yb, int ye, int ua, int ub, int uc, int ud, int va, int vb, int vc, int vd) {
 #ifdef __wasm_simd128__
-    const v128_t full = wasm_i32x4_splat(0xff000000);
-    v128_t U4 = wasm_i32x4_make(u, u + du, u + 2 * du, u + 3 * du), V4 = wasm_i32x4_make(v, v + dv, v + 2 * dv, v + 3 * dv); const v128_t dU = wasm_i32x4_splat(du * 4), dV = wasm_i32x4_splat(dv * 4), sd = wasm_i32x4_splat(stride), nc = wasm_i32x4_splat(nC), n1 = wasm_i32x4_splat(nC - 1);
-    for (; x + 4 <= xe; x += 4, q += 4) {
-      v128_t iu = wasm_i32x4_shr(U4, 16); if (pole) { iu = wasm_i32x4_sub(iu, wasm_v128_and(wasm_i32x4_ge(iu, nc), nc)); iu = wasm_i32x4_sub(iu, wasm_v128_and(wasm_i32x4_ge(iu, nc), nc)); }
-      const v128_t ad = wasm_i32x4_shl(wasm_i32x4_add(wasm_i32x4_mul(iu, sd), wasm_i32x4_shr(V4, 16)), 2), wi = wasm_i32x4_shl(wasm_v128_or(wasm_v128_and(wasm_i32x4_shr(V4, 8), wasm_i32x4_splat(240)), wasm_v128_and(wasm_u32x4_shr(U4, 12), wasm_i32x4_splat(15))), 5);
-      const long long a0 = wasm_i64x2_extract_lane(ad, 0), a1 = wasm_i64x2_extract_lane(ad, 1), w0 = wasm_i64x2_extract_lane(wi, 0), w1 = wasm_i64x2_extract_lane(wi, 1); int s0 = stride, s1 = stride, s2 = stride, s3 = stride;
-      if (pole) { const v128_t c4 = wasm_v128_bitselect(wasm_i32x4_neg(wasm_i32x4_mul(iu, sd)), sd, wasm_i32x4_eq(iu, n1)); s0 = wasm_i32x4_extract_lane(c4, 0); s1 = wasm_i32x4_extract_lane(c4, 1); s2 = wasm_i32x4_extract_lane(c4, 2); s3 = wasm_i32x4_extract_lane(c4, 3); }
-#define PICK(m, ofs, wo, C) { const int* P = (const int*)((const u8*)pol + (int)(ofs)); const v128_t s = wasm_v128_load64_lane(P + C, wasm_v128_load64_zero(P), 1), *w = (const v128_t*)((const u8*)WT + (int)(wo)); m = wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(s), w[0]), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(s), w[1])); }
-      v128_t a, b, e, d; PICK(a, a0, w0, s0) PICK(b, a0 >> 32, w0 >> 32, s1) PICK(e, a1, w1, s2) PICK(d, a1 >> 32, w1 >> 32, s3)
-      wasm_v128_store(q, wasm_v128_or(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(JOIN(a, b), 8), wasm_u16x8_shr(JOIN(e, d), 8)), full)); U4 = wasm_i32x4_add(U4, dU); V4 = wasm_i32x4_add(V4, dV);
+  if (xe - xb == 8) {
+    const int du = (ub - ua) >> 3, dv = (vb - va) >> 3, eu = (((ud - uc) >> 3) - du) >> 3, ev = (((vd - vc) >> 3) - dv) >> 3; const v128_t ramp = wasm_i32x4_const(0, 1, 2, 3), full = wasm_i32x4_splat(0xff000000), nc = wasm_i32x4_splat(nC), pt = wasm_i32x4_splat(pitch);
+    // coordinates of the first four pixels of a row and the step to the next four; both advance by constants from row to row
+    v128_t U = wasm_i32x4_add(wasm_i32x4_splat(ua), wasm_i32x4_mul(wasm_i32x4_splat(du), ramp)), V = wasm_i32x4_add(wasm_i32x4_splat(va), wasm_i32x4_mul(wasm_i32x4_splat(dv), ramp)), dU = wasm_i32x4_splat(du * 4), dV = wasm_i32x4_splat(dv * 4);
+    const v128_t rU = wasm_i32x4_add(wasm_i32x4_splat((uc - ua) >> 3), wasm_i32x4_mul(wasm_i32x4_splat(eu), ramp)), rV = wasm_i32x4_add(wasm_i32x4_splat((vc - va) >> 3), wasm_i32x4_mul(wasm_i32x4_splat(ev), ramp)), eU = wasm_i32x4_splat(eu * 4), eV = wasm_i32x4_splat(ev * 4);
+    int* q = out + yb * W + xb;
+    for (int y = yb; y < ye; y++, q += W) {
+#define FOUR(U4, V4, at) { v128_t iu = wasm_i32x4_shr(U4, 16); if (pole) { iu = wasm_i32x4_sub(iu, wasm_v128_and(wasm_i32x4_ge(iu, nc), nc)); iu = wasm_i32x4_sub(iu, wasm_v128_and(wasm_i32x4_ge(iu, nc), nc)); } \
+      const v128_t ad = wasm_i32x4_shl(wasm_i32x4_add(iu, wasm_i32x4_mul(wasm_i32x4_shr(V4, 16), pt)), 2), wi = wasm_i32x4_shl(wasm_v128_or(wasm_v128_and(wasm_i32x4_shr(U4, 8), wasm_i32x4_splat(240)), wasm_v128_and(wasm_u32x4_shr(V4, 12), wasm_i32x4_splat(15))), 5); \
+      const long long a0 = wasm_i64x2_extract_lane(ad, 0), a1 = wasm_i64x2_extract_lane(ad, 1), w0 = wasm_i64x2_extract_lane(wi, 0), w1 = wasm_i64x2_extract_lane(wi, 1); v128_t a, b, e, d; const u8* B = (const u8*)pol; \
+      PICK(a, (const int*)(B + (int)a0), w0) PICK(b, (const int*)(B + (int)(a0 >> 32)), w0 >> 32) PICK(e, (const int*)(B + (int)a1), w1) PICK(d, (const int*)(B + (int)(a1 >> 32)), w1 >> 32) \
+      wasm_v128_store(q + at, wasm_v128_or(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(JOIN(a, b), 8), wasm_u16x8_shr(JOIN(e, d), 8)), full)); }
+      const v128_t U2 = wasm_i32x4_add(U, dU), V2 = wasm_i32x4_add(V, dV); FOUR(U, V, 0) FOUR(U2, V2, 4)
+      U = wasm_i32x4_add(U, rU); V = wasm_i32x4_add(V, rV); dU = wasm_i32x4_add(dU, eU); dV = wasm_i32x4_add(dV, eV);
     }
-    u += du * (x - xb); v += dv * (x - xb);
+    return;
+  }
 #endif
-    for (; x < xe; x++, u += du, v += dv) { int iu = u >> 16, C = iu + 1; if (pole) { while (iu >= nC) iu -= nC; C = iu + 1 == nC ? 0 : iu + 1; } *q++ = bil(pol + iu * stride + (v >> 16), pol + C * stride + (v >> 16), (u >> 12) & 15, (v >> 12) & 15); }
+  for (int y = yb; y < ye; y++) {
+    const int t = y - yb, us = ua + ((uc - ua) >> 3) * t, vs = va + ((vc - va) >> 3) * t, du = (ub + ((ud - ub) >> 3) * t - us) >> 3, dv = (vb + ((vd - vb) >> 3) * t - vs) >> 3; int u = us, v = vs, *q = out + y * W + xb;
+    for (int x = xb; x < xe; x++, u += du, v += dv) { int iu = u >> 16; if (pole) while (iu >= nC) iu -= nC; const int* P = pol + (v >> 16) * pitch + iu; *q++ = bil(P, P + pitch, (v >> 12) & 15, (u >> 12) & 15); }
   }
 }
+/** A worker's columns, turned into rows `pitch` texels apart. */
+X(turn)(const int* S, int stride, int n, int* D, int pitch) {
+  for (int c0 = 0; c0 < n; c0 += 32) for (int r = 0, cn = mini(32, n - c0); r + 4 <= stride; r += 4) {
+    int c = 0; int* d = D + r * pitch + c0; const int* s = S + c0 * stride + r;
+#ifdef __wasm_simd128__
+    for (; c + 4 <= cn; c += 4) {
+      const v128_t a = wasm_v128_load(s + c * stride), b = wasm_v128_load(s + (c + 1) * stride), e = wasm_v128_load(s + (c + 2) * stride), g = wasm_v128_load(s + (c + 3) * stride), p = wasm_i32x4_shuffle(a, b, 0, 4, 1, 5), q = wasm_i32x4_shuffle(e, g, 0, 4, 1, 5), u = wasm_i32x4_shuffle(a, b, 2, 6, 3, 7), v = wasm_i32x4_shuffle(e, g, 2, 6, 3, 7);
+      wasm_v128_store(d + c, wasm_i64x2_shuffle(p, q, 0, 2)); wasm_v128_store(d + pitch + c, wasm_i64x2_shuffle(p, q, 1, 3)); wasm_v128_store(d + 2 * pitch + c, wasm_i64x2_shuffle(u, v, 0, 2)); wasm_v128_store(d + 3 * pitch + c, wasm_i64x2_shuffle(u, v, 1, 3));
+    }
+#endif
+    for (; c < cn; c++) for (int k = 0; k < 4; k++) d[k * pitch + c] = s[c * stride + k];
+  }
+}
+/** Puts blocks [from, to) of a share where they belong in the whole picture. */
+X(place)(const int* S, int sp, int* D, int dp, int rows, const int* bl, int n) {
+  for (int r = 0; r < rows; r++) for (int i = 0, c = 0; i < n; i += 2) { const int a = bl[i], w = bl[i + 1] - a; const int* s = S + r * sp + c; int *d = D + r * dp + a, k = 0; for (; k + 4 <= w; k += 4) *(i4_u*)(d + k) = *(const i4_u*)(s + k); for (; k < w; k++) d[k] = s[k]; c += (w + 7) & ~7; }
+}
+/** Repeats the first column after the last one of a full circle. */
+X(seam)(int* D, int pitch, int nC, int rows) { for (int r = 0; r < rows; r++) D[r * pitch + nC] = D[r * pitch]; }
 /** Bilinear resample of the polar buffer to the screen, 16.16 fixed point. Cells over smooth sky, haze and cloud are filled from their corners. */
 X(warp)(Ctx* c, int gw, int gh, int gs, int W, int H, int moved) {
-  const float *U = PTR(float, I_GU), *V = PTR(float, I_GV), *p = c->F; const int *pol = PTR(int, I_POL), stride = c->I[I_STRIDE], nC = c->I[I_NC], pole = c->I[I_POLE], fh = (stride + 7) >> 3; int* out = PTR(int, I_OUT); const u8* FL = PTR(u8, I_FLT); const s8* WT = PTR(s8, I_WTAB); const float pxs = p[F_PXS], pys = p[F_PYS], hC = nC * 0.5f; (void)moved;
+  const float *U = PTR(float, I_GU), *V = PTR(float, I_GV), *p = c->F; const int *pol = PTR(int, I_POL), stride = c->I[I_STRIDE], pitch = c->I[I_PITCH], nC = c->I[I_NC], pole = c->I[I_POLE], fh = (stride + 7) >> 3; int* out = PTR(int, I_OUT); const u8* FL = PTR(u8, I_FLT); const s8* WT = PTR(s8, I_WTAB); const float pxs = p[F_PXS], pys = p[F_PYS], hC = nC * 0.5f; (void)moved;
   for (int j = 0; j < gh - 1; j++) for (int i = 0; i < gw - 1; i++) {
     const int o = j * gs + i, xb = i * 8, xe = mini(W, xb + 8), yb = j * 8, ye = mini(H, yb + 8); float a = U[o], b = U[o + 1], e = U[o + gs], d = U[o + gs + 1]; const float va = V[o], vb = V[o + 1], vc = V[o + gs], vd = V[o + gs + 1];
     if (pole) {
       a += nC; b += nC; e += nC; d += nC; if (b - a > hC) b -= nC; else if (a - b > hC) b += nC; if (e - a > hC) e -= nC; else if (a - e > hC) e += nC; if (d - a > hC) d -= nC; else if (a - d > hC) d += nC;
       const float lo = minf(minf(a, b), minf(e, d)); if (lo < 0) { a += nC; b += nC; e += nC; d += nC; }
       if (pxs > xb - 12 && pxs < xe + 12 && pys > yb - 12 && pys < ye + 12) { // the azimuths all meet here: nearest ring, single colour
-        const int k = pol[(int)clampf(va, 0, stride - 2)]; for (int y = yb; y < ye; y++) for (int x = xb; x < xe; x++) out[y * W + x] = k | 0xff000000; continue;
+        const int k = pol[(int)clampf(va, 0, stride - 2) * pitch]; for (int y = yb; y < ye; y++) for (int x = xb; x < xe; x++) out[y * W + x] = k | 0xff000000; continue;
       }
     }
 #define FX(x) (int)((x) * 65536.f)
@@ -733,7 +763,7 @@ X(warp)(Ctx* c, int gw, int gh, int gs, int W, int H, int moved) {
       }
     }
 #endif
-    if (pole) cell(pol, WT, stride, nC, 1, out, W, xb, xe, yb, ye, FX(a), FX(b), FX(e), FX(d), FX(va), FX(vb), FX(vc), FX(vd)); else cell(pol, WT, stride, nC, 0, out, W, xb, xe, yb, ye, FX(a), FX(b), FX(e), FX(d), FX(va), FX(vb), FX(vc), FX(vd));
+    if (pole) cell(pol, WT, pitch, nC, 1, out, W, xb, xe, yb, ye, FX(a), FX(b), FX(e), FX(d), FX(va), FX(vb), FX(vc), FX(vd)); else cell(pol, WT, pitch, nC, 0, out, W, xb, xe, yb, ye, FX(a), FX(b), FX(e), FX(d), FX(va), FX(vb), FX(vc), FX(vd));
   }
 }
 
@@ -902,6 +932,41 @@ X(mirror)(Ctx* c, int a, int b) {
   // waves smear a reflection sideways too
   if (a == 0 && b == 128) for (int i = 0; i < RN; i++) { const f4 first = R[i]; f4 prev = R[127 * RN + i]; for (int j = 0; j < 128; j++) { const f4 m = R[j * RN + i], n = j == 127 ? first : R[(j + 1) * RN + i]; R[j * RN + i] = m * sp(0.4f) + (prev + n) * sp(0.3f); prev = m; } }
 }
+/** Foreground wins: every coarse depth cell takes the nearest depth around it, so a ridge line moves in one piece when the picture is corrected for parallax. */
+X(spread)(const float* D, float* O, int cols, int n, float* T) {
+  for (int m = 0; m < cols; m++) {
+    const float* a = D + m * n; float* t = T + m * n; int r = 1; t[0] = maxf(a[0], a[1]);
+    for (; r + 4 < n; r += 4) *(f4_u*)(t + r) = max4(max4(*(const f4_u*)(a + r - 1), *(const f4_u*)(a + r)), *(const f4_u*)(a + r + 1));
+    for (; r < n - 1; r++) t[r] = maxf(maxf(a[r - 1], a[r]), a[r + 1]); t[n - 1] = maxf(a[n - 2], a[n - 1]);
+  }
+  for (int m = 0; m < cols; m++) { const float *a = T + maxi(0, m - 1) * n, *b = T + m * n, *d = T + mini(cols - 1, m + 1) * n; float* o = O + m * n; int r = 0; for (; r + 4 <= n; r += 4) *(f4_u*)(o + r) = max4(max4(*(const f4_u*)(a + r), *(const f4_u*)(b + r)), *(const f4_u*)(d + r)); for (; r < n; r++) o[r] = maxf(maxf(a[r], b[r]), d[r]); }
+}
+/** Frosted glass: a rectangle of the picture becomes a soft blur of itself, with rounded corners. T holds the coarse grid. */
+X(frost)(int* out, int W, int x0, int y0, int x1, int y1, f4* T, int rad) {
+  const int gw = ((x1 - x0 + 15) >> 4) + 1, gh = ((y1 - y0 + 15) >> 4) + 1; if (x1 <= x0 || y1 <= y0) return;
+  for (int j = 0; j < gh; j++) for (int i = 0; i < gw; i++) {
+    int r = 0, g = 0, b = 0; for (int v = -9; v <= 9; v += 6) for (int u = -9; u <= 9; u += 6) { const int c = out[mini(y1 - 1, maxi(y0, y0 + j * 16 + v)) * W + mini(x1 - 1, maxi(x0, x0 + i * 16 + u))]; r += c & 255; g += (c >> 8) & 255; b += (c >> 16) & 255; }
+    T[j * gw + i] = (f4){ r * 4.f, g * 4.f, b * 4.f, 0 };
+  }
+  for (int pass = 0; pass < 3; pass++) {
+    for (int j = 0; j < gh; j++) { f4 *t = T + j * gw, l = t[0]; for (int i = 0; i < gw; i++) { const f4 m = t[i]; t[i] = (l + t[mini(gw - 1, i + 1)]) * sp(0.25f) + m * sp(0.5f); l = m; } }
+    for (int i = 0; i < gw; i++) { f4 l = T[i]; for (int j = 0; j < gh; j++) { const f4 m = T[j * gw + i]; T[j * gw + i] = (l + T[mini(gh - 1, j + 1) * gw + i]) * sp(0.25f) + m * sp(0.5f); l = m; } }
+  }
+  for (int j = 0; j + 1 < gh; j++) for (int y = 0, e = mini(16, y1 - y0 - j * 16); y < e; y++) {
+    const int Y = y0 + j * 16 + y, dy = mini(Y - y0, y1 - 1 - Y), in = dy < rad ? rad - (int)sqrf((float)(rad * rad - (rad - dy) * (rad - dy))) : 0, xa = x0 + in, xb = x1 - in; int* o = out + Y * W; const f4 fy = sp(y * (1 / 16.f)); const f4* t = T + j * gw;
+    for (int i = 0; i + 1 < gw; i++) {
+      const f4 a = t[i] + (t[i + gw] - t[i]) * fy, b = t[i + 1] + (t[i + 1 + gw] - t[i + 1]) * fy; int x = x0 + i * 16; const int xe = mini(x + 16, xb);
+#ifdef __wasm_simd128__
+      if (x >= xa && x + 16 <= xb) {
+        const v128_t A = wasm_i32x4_trunc_sat_f32x4((v128_t)a), S = wasm_i32x4_trunc_sat_f32x4((v128_t)((b - a) * sp(1 / 16.f))), ff = wasm_i32x4_splat(0xff000000), k = wasm_i16x8_splat(32); v128_t p = wasm_i16x8_add(wasm_i16x8_narrow_i32x4(A, wasm_i32x4_add(A, S)), k); const v128_t s2 = wasm_i16x8_shl(wasm_i16x8_narrow_i32x4(S, S), 1);
+        for (int q = 0; q < 4; q++) { const v128_t p1 = wasm_i16x8_add(p, s2); wasm_v128_store(o + x + q * 4, wasm_v128_or(wasm_u8x16_narrow_i16x8(wasm_i16x8_shr(p, 6), wasm_i16x8_shr(p1, 6)), ff)); p = wasm_i16x8_add(p1, s2); }
+        continue;
+      }
+#endif
+      for (; x < xe; x++) if (x >= xa) { const f4 c = a + (b - a) * sp((x - x0 - i * 16) * (1 / 16.f)); o[x] = 0xff000000 | (int)(c[0] * (1 / 64.f)) | ((int)(c[1] * (1 / 64.f)) << 8) | ((int)(c[2] * (1 / 64.f)) << 16); }
+    }
+  }
+}
 /** Lays runs of premultiplied pixels over a picture: n runs of [offset, length], pixels back to back. */
 X(lay)(int* out, const int* runs, int n, const int* px) {
   for (int i = 0; i < n; i++) { int* o = out + runs[i * 2]; for (int k = 0, e = runs[i * 2 + 1]; k < e; k++, px++) { const int s = *px, t = 256 - ((u32)s >> 24); o[k] = t <= 1 ? s : (s + ((((o[k] & M) * t) >> 8) & M) + ((((o[k] & 0xff00) * t) >> 8) & 0xff00)) | 0xff000000; } }
@@ -944,8 +1009,9 @@ X(lay)(int* out, const int* runs, int n, const int* px) {
 #define F_JCY 179
 #define F_JSUN 180
 #define F_JLOD 183
+#define F_JX 184
 enum { JNOZ = 13, JAB = 14, JACC = 16, JDMG = 19, JSUN = 20, JFT = 21, JFA = 24, JGLOW = 30, JCAN = 36, JRO = 39, JBURN = 40, JF0 = 43, JNX = 46, JNY = 47 };
-#define ENVN 32
+#define ENVN 64
 #define VXX 72
 #define VXY 28
 #define VXZ 100
@@ -1018,7 +1084,7 @@ X(jetlight)(Ctx* c, int nv, int a0, int a1) {
   }
 }
 typedef struct { int t, mat; f4 n0, n1, n2, d0, d1, d2, s0, s1, s2; float x0, y0, ux, uy, kx, ky, za, zb, zc, ua, ub, uc, wa, wb, wc; } Tri;
-typedef struct { const float *sx, *sy, *iz, *uv, *lin, *g; const f4 *WN, *VD, *VS, *E; const u16* idx; const u8 *mats, *tx; int tn, lod; float ab, dmg; f4 L, sun, acc, tz, can, burn; float ro, f0; } JS_;
+typedef struct { const float *sx, *sy, *iz, *uv, *lin, *g; const f4 *WN, *VD, *VS, *E; const u16* idx; const u8 *mats, *tx; int tn, lod; float ab, dmg; f4 L, sun, acc, tz, can, burn; float ro, f0; const f4 *P, *R; f4 eye, sb; float seat, clear, shift, mirror; } JS_;
 static __attribute__((noinline)) void trisetup(const JS_* J, Tri* T, int t) {
   T->t = t; const int a = J->idx[t], b = J->idx[t + 1], d = J->idx[t + 2], tn = J->tn; const float x0 = J->sx[a], y0 = J->sy[a], x1 = J->sx[b] - x0, y1 = J->sy[b] - y0, x2 = J->sx[d] - x0, y2 = J->sy[d] - y0, i = 1 / (x1 * y2 - x2 * y1), *uv = J->uv;
   T->x0 = x0; T->y0 = y0; T->ux = y2 * i; T->uy = -x2 * i; T->kx = -y1 * i; T->ky = x1 * i; T->za = J->iz[a]; T->zb = J->iz[b]; T->zc = J->iz[d]; T->mat = J->mats[a]; T->n0 = J->WN[a]; T->n1 = J->WN[b]; T->n2 = J->WN[d]; T->d0 = J->VD[a]; T->d1 = J->VD[b]; T->d2 = J->VD[d]; T->s0 = J->VS[a]; T->s1 = J->VS[b]; T->s2 = J->VS[d];
@@ -1032,19 +1098,40 @@ IN f4 bary(const Tri* T, float qx, float qy, int in) {
 IN f4 paint(const JS_* J, const Tri* T, f4 w, float* wear, float* zv) {
   f4 A = { AL[T->mat][0], AL[T->mat][1], AL[T->mat][2], 0 }; if (T->mat > 1) return A;
   const int tn = J->tn; const float U = clampf(T->ua * w[0] + T->ub * w[1] + T->uc * w[2] - 0.5f, 0, tn - 2), V = clampf(T->wa * w[0] + T->wb * w[1] + T->wc * w[2] - 0.5f, 0, tn - 2); const int iu = (int)U, iv = (int)V; *zv = V / tn;
-  if (T->mat == 0) { const int* q = (const int*)J->tx + iv * tn + iu; const f4 e = blend4(q[0], q[1], q[tn], q[tn + 1], (int)((U - iu) * 256), (int)((V - iv) * 256)); A = (f4){ J->lin[(int)e[0]], J->lin[(int)e[1]], J->lin[(int)e[2]], 0 }; const float ac = 1 - e[3] * (1 / 255.f); if (ac > 0.004f) A += (J->acc - A) * sp(ac); *wear = (e[1] - 96) * 0.0011f; }
+  { const int* q = (const int*)J->tx + iv * tn + iu; const f4 e = blend4(q[0], q[1], q[tn], q[tn + 1], (int)((U - iu) * 256), (int)((V - iv) * 256)); A = (f4){ J->lin[(int)e[0]], J->lin[(int)e[1]], J->lin[(int)e[2]], 0 }; const float ac = 1 - e[3] * (1 / 122.f); if (ac > 0.004f) { A += (J->acc - A) * sp(ac); *wear = 0; } else *wear = (191.f - e[3]) * 0.0042f; }
   if (J->dmg > 0.02f) { const float fx = U * (1 << J->lod) * 0.013f, fy = V * (1 << J->lod) * 0.011f, a = fx - (int)fx, b = fy - (int)fy, m = (a < 0.5f ? a : 1 - a) * 2 + (b < 0.5f ? b : 1 - b) * 2 - 0.55f; if (m > 0) A *= sp(1 - J->dmg * 0.88f * minf(1, m)); }
   return A;
+}
+/** Crew and cockpit as ellipsoids around the pilot's eyes: centre, inverse radii, colour, sheen. */
+static const float CREW[7][10] = {
+  { 0, 0.02f, 0.03f, 6.4f, 5.6f, 5.6f, 0.5f, 0.52f, 0.5f, 0.05f }, { 0, -0.015f, -0.045f, 7.4f, 8.6f, 7.2f, 0.012f, 0.014f, 0.02f, 0.5f }, { 0, -0.46f, 0.08f, 3.6f, 3.2f, 5.2f, 0.09f, 0.105f, 0.06f, 0 },
+  { 0, -0.28f, 0.34f, 4.3f, 1.8f, 9, 0.022f, 0.022f, 0.025f, 0.02f }, { 0, 0.1f, 0.33f, 5.6f, 6.2f, 9.5f, 0.05f, 0.048f, 0.04f, 0.02f }, { 0, -0.5f, -0.95f, 2.6f, 4.4f, 2.6f, 0.016f, 0.017f, 0.019f, 0.03f }, { 0, -0.12f, -0.82f, 9, 4.6f, 40, 0.05f, 0.11f, 0.07f, 0.35f } };
+/** What the glass lets through: a ray in the body frame against the crew. */
+static __attribute__((noinline)) f4 inside(const JS_* J, const Tri* T, f4 w, f4 v, f4 amb) {
+  const int a = J->idx[T->t], b = J->idx[T->t + 1], d = J->idx[T->t + 2]; const f4 q = J->P[a] * sp(w[0]) + J->P[b] * sp(w[1]) + J->P[d] * sp(w[2]) - J->eye, k = { dt3(J->R[0], v), dt3(J->R[1], v), dt3(J->R[2], v), 0 };
+  float best = 1e9f; f4 C = amb * (f4){ 0.03f, 0.031f, 0.034f, 0 };
+  for (int s = 0; s < (J->seat > 0.1f ? 2 : 1); s++) for (int i = 0; i < 7; i++) {
+    const float* e = CREW[i]; const f4 iv = { e[3], e[4], e[5], 0 }, o = (q - (f4){ e[0], e[1], e[2] + s * J->seat, 0 }) * iv, h = k * iv; const float A = dt3(h, h), B = dt3(o, h), Q = B * B - A * (dt3(o, o) - 1); if (Q <= 0) continue;
+    const float t = (-B - sqrf(Q)) / A; if (t < 0 || t > best) continue; best = t; f4 n = (o + h * sp(t)) * iv; n *= sp(1 / sqrf(dt3(n, n) + 1e-9f));
+    const float l = maxf(0, dt3(n, J->sb)), g = 1 + dt3(n, k), g2 = g * g; C = (f4){ e[6], e[7], e[8], 0 } * (J->sun * sp(l * 0.8f) + amb * sp(0.45f + 0.4f * n[1])) + amb * sp(e[9] * (0.25f + g2 * g2)) + J->sun * sp(e[9] * (l > 0.93f ? (l - 0.93f) * 9 : 0));
+  }
+  return C;
 }
 /** Splits the light reaching a point into what the paint tints and what it mirrors. */
 IN void light(const JS_* J, const Tri* T, f4 w, f4 v, float wear, float zv, f4* dif, f4* spec) {
   const f4 w0 = sp(w[0]), w1 = sp(w[1]), w2 = sp(w[2]); f4 N = T->n0 * w0 + T->n1 * w1 + T->n2 * w2; const float shd = N[3]; N *= sp(1 / sqrf(dt3(N, N) + 1e-9f)); const int mat = T->mat;
   const float vn = maxf(0.03f, -dt3(N, v)), ndl = dt3(N, J->L); f4 D = T->d0 * w0 + T->d1 * w1 + T->d2 * w2, C;
-  if (mat == 2) { const float f1 = 1 - vn, f2 = f1 * f1; C = envat(J->E, ENVN, v + N * sp(2 * vn)) * J->can * sp(0.5f + 0.41f * f2 * f2 * f1); } // the canopy is a tinted mirror
-  else C = T->s0 * w0 + T->s1 * w1 + T->s2 * w2;
+  const float g1 = 1 - vn, g2 = g1 * g1, g5 = g2 * g2 * g1; f4 tint = J->can;
+  if (mat == 2) { // the canopy is a tinted mirror with a cockpit behind it
+    if (J->shift > 0) tint = max4(tint + (f4){ 0.95f, -0.62f, 0.5f, 0 } * sp(J->shift * g1), sp(0.04f));
+    C = envat(J->E, ENVN, v + N * sp(2 * vn)) * tint * sp(J->mirror * (0.36f + 0.62f * g5)); if (J->clear > 0.04f) C += inside(J, T, w, v, D) * (tint * sp(0.55f) + sp(0.45f)) * sp(J->clear * (1 - g5));
+  } else {
+    C = T->s0 * w0 + T->s1 * w1 + T->s2 * w2;
+    if (mat == 0) { const float ro = J->ro + wear, g = clampf(1.2f - ro * 2.1f, 0, 0.9f); if (g > 0.03f) C = C * sp(1 - g) + envat(J->E, ENVN, v + N * sp(2 * vn)) * sp(g * (J->f0 + (maxf(1 - ro, J->f0) - J->f0) * g5) * 0.9f); }
+  }
   if (ndl > 0 && shd > 0.02f) {
     const f4 H = J->L - v; const float hl = 1 / sqrf(dt3(H, H)), nh = dt3(N, H) * hl; const f4 S = J->sun * sp(shd); D += S * sp(ndl);
-    if (nh > 0.5f) { const float ro = clampf((mat ? RO[mat] : J->ro) + wear, 0.06f, 1), f0 = mat ? F0[mat] : J->f0, vh = 1 + dt3(v, H) * hl, v2 = vh * vh, r2 = ro * ro, a2 = r2 * r2, dd = nh * nh * (a2 - 1) + 1, k2 = (ro + 1) * (ro + 1) * 0.125f, q = minf(14, (a2 * (f0 + (1 - f0) * v2 * v2 * vh) * 0.25f * ndl) / (dd * dd * (ndl * (1 - k2) + k2) * (vn * (1 - k2) + k2))); C += S * (mat == 2 ? J->can * sp(0.8f) + sp(0.2f) : sp(1)) * sp(q); }
+    if (nh > 0.5f) { const float ro = clampf((mat ? RO[mat] : J->ro) + wear, 0.06f, 1), f0 = mat ? F0[mat] : J->f0, vh = 1 + dt3(v, H) * hl, v2 = vh * vh, r2 = ro * ro, a2 = r2 * r2, dd = nh * nh * (a2 - 1) + 1, k2 = (ro + 1) * (ro + 1) * 0.125f, q = minf(14, (a2 * (f0 + (1 - f0) * v2 * v2 * vh) * 0.25f * ndl) / (dd * dd * (ndl * (1 - k2) + k2) * (vn * (1 - k2) + k2))); C += S * (mat == 2 ? tint * sp(0.8f) + sp(0.2f) : sp(1)) * sp(q); }
     // brushed skin stretches the highlight across the grain
     if (mat == 0 || mat == 3) { const float th = dt3(J->tz, H) * hl, a = maxf(0, 1 - th * th), a2 = a * a, a4 = a2 * a2, a16 = a4 * a4 * a4 * a4; C += S * sp(a16 * a16 * (mat ? 0.2f : 0.03f + J->f0 * 0.35f) * minf(1, ndl * 2)); }
   }
@@ -1052,8 +1139,8 @@ IN void light(const JS_* J, const Tri* T, f4 w, f4 v, float wear, float zv, f4* 
   *dif = D; *spec = C;
 }
 X(jetshade)(Ctx* c, int VW, int VH, int X0, int Y0, int w, int h, int S, int AW, int ax, int ay) {
-  const float *p = c->F, *g = p + F_JB, foc = p[F_JFOC], ifo = 1 / foc, zn = p[F_JBOX + 4]; const u32* ib = PTR(u32, J_IB); const u8 *key = PTR(u8, J_KEY), *pad_ = 0; const u16* T8 = PTR(u16, J_TONE); (void)pad_; int lod = log2i(maxf(1, 36.571f * zn * ifo * 1.35f)); if (lod > 5) lod = 5; if (lod < (int)p[F_JLOD]) lod = (int)p[F_JLOD];
-  const JS_ J = { PTR(float, J_SX), PTR(float, J_SY), PTR(float, J_IZ), PTR(float, J_UV), PTR(float, J_LIN), g, PTR(f4, J_WN), PTR(f4, J_VD), PTR(f4, J_VS), PTR(f4, J_ENV), PTR(u16, J_IDX), PTR(u8, J_MAT), PTR(u8, J_TEX + lod), 1024 >> lod, lod, g[JAB], g[JDMG], V3(LD), V3(LC) * sp(g[JSUN]), V3(F_JB + JACC), PTR(f4, J_RM)[2], V3(F_JB + JCAN), V3(F_JB + JBURN), g[JRO], g[JF0] };
+  const float *p = c->F, *g = p + F_JB, foc = p[F_JFOC], ifo = 1 / foc, zn = p[F_JBOX + 4]; const u32* ib = PTR(u32, J_IB); const u16 *key = PTR(u16, J_KEY), *T8 = PTR(u16, J_TONE); int lod = log2i(maxf(1, 36.571f * zn * ifo * 1.35f)); if (lod > 5) lod = 5; if (lod < (int)p[F_JLOD]) lod = (int)p[F_JLOD];
+  const JS_ J = { PTR(float, J_SX), PTR(float, J_SY), PTR(float, J_IZ), PTR(float, J_UV), PTR(float, J_LIN), g, PTR(f4, J_WN), PTR(f4, J_VD), PTR(f4, J_VS), PTR(f4, J_ENV), PTR(u16, J_IDX), PTR(u8, J_MAT), PTR(u8, J_TEX + lod), 1024 >> lod, lod, g[JAB], g[JDMG], V3(LD), V3(LC) * sp(g[JSUN]), V3(F_JB + JACC), PTR(f4, J_RM)[2], V3(F_JB + JCAN), V3(F_JB + JBURN), g[JRO], g[JF0], PTR(f4, J_POS), PTR(f4, J_RM) + 36, V3(F_JX), V3(F_JSUN), p[F_JX + 3], p[F_JX + 4], p[F_JX + 5], p[F_JX + 6] };
   const f4 tr = V3(F_JB + JFT), fa = V3(F_JB + JFA), R3 = V3(3), U3 = V3(6), D3 = V3(9); const int W = w * S, B = S == 2 ? 2 : 1; Tri T; T.t = -1;
 #define RAY(qx, qy) ({ const float xx = ((qx) - VW * 0.5f) * ifo, yy = (VH * 0.5f - (qy)) * ifo; (D3 + U3 * sp(yy) + R3 * sp(xx)) * sp(1 / sqrf(1 + xx * xx + yy * yy)); })
 #define TRI(id) { const int t_ = ((id) & 0xffff) * 3 - 3; if (t_ != T.t) trisetup(&J, &T, t_); }

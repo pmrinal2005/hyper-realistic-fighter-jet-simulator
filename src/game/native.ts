@@ -7,7 +7,7 @@ import { SCALAR, SIMD } from "./native.gen";
 export { F, I, JS } from "./native.gen";
 
 type Fn = (ctx: number, ...a: number[]) => void;
-export interface Exports { columns: Fn; cells: Fn; sharp: Fn; flatmap: Fn; grid: Fn; dilate: Fn; warp: Fn; grow: Fn; lay: Fn; skyblocks: Fn; skydilate: Fn; mirror: Fn; jetxf: Fn; jetfill: Fn; jetlight: Fn; jetshade: Fn; __stack_pointer: WebAssembly.Global }
+export interface Exports { columns: Fn; cells: Fn; sharp: Fn; flatmap: Fn; grid: Fn; dilate: Fn; warp: Fn; grow: Fn; lay: Fn; spread: Fn; frost: Fn; turn: Fn; place: Fn; seam: Fn; skyblocks: Fn; skydilate: Fn; mirror: Fn; jetxf: Fn; jetfill: Fn; jetlight: Fn; jetshade: Fn; __stack_pointer: WebAssembly.Global }
 export interface Native {
   mem: WebAssembly.Memory; ex: Exports; simd: boolean;
   f32: Float32Array; f64: Float64Array; i32: Int32Array; u16: Uint16Array; u8: Uint8Array;
@@ -21,7 +21,7 @@ const bytes = (s: string): Uint8Array<ArrayBuffer> => { const t = atob(s), b = n
 export const SKY_CELLS = 360000;
 export const RN = 14, MIRROR = 128, SKY_BUFS = 3;
 /** Private memory of a strip worker and of the sky worker. */
-export const STRIP_MEM = 30 << 20, SKY_MEM = 6 << 20, STACK = 32768;
+export const STRIP_MEM = 40 << 20, SKY_MEM = 6 << 20, STACK = 32768;
 /** Word offset of the float block inside a context, byte offset of its doubles, and the size of a context. */
 export const FO = 128, DO = 1280, CTX = 2048;
 

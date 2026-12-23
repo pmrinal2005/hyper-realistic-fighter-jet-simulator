@@ -2,7 +2,8 @@
 // and the frame's own camera, so the ladder sits on the real horizon.
 import { canvas, ctx2d, type Cv } from "./art";
 import { VIEW } from "./camera";
-import { ACCENTS, FRIEND } from "./config";
+import { FRIEND } from "./config";
+import { PF, TRIMS } from "./hangar";
 import { clamp, DEG, qrot, wrapD, wrapPi } from "./math";
 import type { Proj } from "./proj";
 import { KIND, MF, MJ, MS, NM, ST, type Sim } from "./sim";
@@ -11,7 +12,8 @@ export const MONO = '"B612 Mono", ui-monospace, Menlo, Consolas, monospace';
 export const KT = 1.94384, FT = 3.28084;
 const G = "#8dffba", AMB = "#ffc552", RED = "#ff4a4a";
 
-export const tintOf = (sim: Sim, j: number): string => (sim.accent[j] === 255 || sim.team[j] === 0 ? FRIEND : ACCENTS[sim.accent[j] % 12]);
+/** Squadron colour of an aircraft; a wingman shows as a friend. */
+export const tintOf = (sim: Sim, j: number): string => (j > 0 && sim.team[j] === 0 ? FRIEND : TRIMS[sim.kits[j].trim].hex);
 
 export interface HudIn {
   c: CanvasRenderingContext2D; sim: Sim; proj: Proj; VW: number; VH: number; dpr: number; view: number; time: number;
@@ -55,7 +57,7 @@ export class Hud {
       if (h.view !== VIEW.TOP) this.ladder(h);
       this.readouts(h); this.targets(h); this.gun(h); this.cursor(h);
     }
-    this.threats(h); this.cues(h);
+    this.threats(h); this.cues(h); if (h.sim.st[0] === ST.FLY) this.heat(h);
     c.restore();
   }
 
@@ -106,7 +108,7 @@ export class Hud {
     this.font(11); c.textAlign = "left";
     const L = cx - dx - 36 * u, R = cx + dx - 36 * u, vs = Math.round((v[1] * FT * 60) / 100) * 100;
     this.txt("KT", L, cy - 21 * u, G); this.txt("FT", R, cy - 21 * u, G);
-    this.txt(`M ${sim.mach[0].toFixed(2)}`, L, cy + 24 * u, G); this.txt(`G ${sim.nz[0].toFixed(1)}`, L, cy + 39 * u, sim.nz[0] > 7.5 ? AMB : G); this.txt(`\u03b1 ${(sim.aoa[0] / DEG).toFixed(1)}`, L, cy + 54 * u, sim.aoa[0] > 0.36 ? AMB : G);
+    this.txt(`M ${sim.mach[0].toFixed(2)}`, L, cy + 24 * u, G); this.txt(`G ${sim.nz[0].toFixed(1)}`, L, cy + 39 * u, sim.nz[0] > 7.5 ? AMB : G); this.txt(`\u03b1 ${(sim.aoa[0] / DEG).toFixed(1)}`, L, cy + 54 * u, sim.aoa[0] > sim.pf[PF.AMAX] - 0.07 ? AMB : G);
     if (sim.agl[0] < 1500) this.txt(`R ${Math.max(0, Math.round((sim.agl[0] * FT) / 10) * 10)}`, R, cy + 24 * u, sim.agl[0] < 90 ? AMB : G);
     this.txt(`${vs < 0 ? "\u25bc" : "\u25b2"} ${Math.abs(vs)}`, R, cy + (sim.agl[0] < 1500 ? 39 : 24) * u, G);
   }
@@ -169,6 +171,13 @@ export class Hud {
     c.beginPath(); c.arc(x, y, r, 0, 7); this.ink(col, 1.3 * u);
     c.beginPath(); c.arc(x, y, r + 4 * u, -Math.PI / 2, -Math.PI / 2 + 6.283 * clamp(1 - d / 1500, 0.02, 1)); this.ink(col, 2.6 * u);
     c.beginPath(); c.arc(x, y, 1.7 * u, 0, 7); c.fillStyle = col; c.fill();
+  }
+
+  /** Cannon temperature, only while it matters. */
+  private heat(h: HudIn): void {
+    const { sim } = h, t = sim.gunH[0], u = this.u, c = this.c; if (t < 0.3 && !sim.jam[0]) return;
+    const x = h.VW / 2, y = h.VH * 0.6, w = 58 * u, hot = sim.jam[0] === 1, col = hot ? RED : t > 0.75 ? AMB : G; c.globalAlpha = hot ? 1 : clamp((t - 0.3) * 4, 0, 0.9); c.fillStyle = "rgba(0,16,11,.4)"; c.fillRect(x - w, y, w * 2, 3 * u); c.fillStyle = col; c.fillRect(x - w, y, w * 2 * t, 3 * u);
+    if (hot) { this.font(10.5, 700); c.textAlign = "center"; this.txt("GUN COOLING", x, y + 11 * u, RED); } c.globalAlpha = 1;
   }
 
   private bearing(h: HudIn, x: number, z: number): number {

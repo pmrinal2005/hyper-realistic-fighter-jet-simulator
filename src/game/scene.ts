@@ -5,6 +5,7 @@ import { skySample } from "./atmosphere";
 import { TONE } from "./cpuCore";
 import { P, type Env } from "./env";
 import { F, fireRamp, LS, MAXL, MAXP, MAXR, MAXS, PS, PT, RS, SS, TL } from "./fx";
+import { BURNERS, JETS } from "./hangar";
 import { clamp, mulberry, qrot, smooth, wrapD } from "./math";
 import type { Painter, Sprite } from "./painter";
 import { Proj } from "./proj";
@@ -19,7 +20,7 @@ export interface SceneIn {
   sim: Sim; env: Env; p: Float64Array; painter: Painter;
   /** Display size of the 3-D viewport in device pixels. */
   VW: number; VH: number;
-  world: Cv; grid: boolean; cockpit: number; budget: number; bolt: Bolt | null; time: number; dt: number; dpr: number;
+  world: Cv; grid: boolean; cockpit: number; budget: number; /** Panels of the page the aircraft must not be drawn over: left, top, right, bottom. */ holes: number[][]; bolt: Bolt | null; time: number; dt: number; dpr: number;
 }
 
 export class Scene {
@@ -110,7 +111,7 @@ export class Scene {
     this.S = S; this.op = ""; this.area = 0;
     q.set(p, S.VW, S.VH);
     c.save();
-    c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(0, 0, S.VW, S.VH); c.clip();
+    c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(0, 0, S.VW, S.VH); for (const h of S.holes) c.rect(h[0], h[1], h[2] - h[0], h[3] - h[1]); c.clip("evenodd");
     c.imageSmoothingEnabled = true;
     // light and haze for this frame
     const y = p[1];
@@ -215,31 +216,32 @@ export class Scene {
 
   private plume(i: number): void {
     const { sim, p, time } = this.S, q = this.proj, v = this.v, a = i * 3, ab = sim.ab[i], c = this.c, fl = 0.93 + 0.07 * Math.sin(time * 71 + i) + 0.05 * Math.sin(time * 117);
-    this.basis(i);
+    this.basis(i); const jet = JETS[sim.kits[i].jet], [nx, ny, nz] = jet.noz, b = BURNERS[sim.kits[i].burner], h = b.halo, flame = this.art.flame(sim.kits[i].burner), wide = nx < 0.7 ? 0.46 : 0.6;
     const L = (5 + 4.4 * ab) * fl, back = smooth(-0.25, 0.45, v[6] * q.b[6] + v[7] * q.b[7] + v[8] * q.b[8]), night = 0.72 + 0.28 * p[P.NI];
     this.mode("lighter");
     for (let s = -1; s <= 1; s += 2) {
-      const x = sim.rpos[a] + v[0] * 0.8 * s - v[6] * 8.1, y = sim.rpos[a + 1] + v[1] * 0.8 * s - v[7] * 8.1, z = sim.rpos[a + 2] + v[2] * 0.8 * s - v[8] * 8.1;
+      const x = sim.rpos[a] + v[0] * nx * s + v[3] * ny - v[6] * nz, y = sim.rpos[a + 1] + v[1] * nx * s + v[4] * ny - v[7] * nz, z = sim.rpos[a + 2] + v[2] * nx * s + v[5] * ny - v[8] * nz;
       if (!q.pt(x, y, z)) continue;
       const o = this.occ(6); if (o < 0.03) continue;
-      const x0 = q.sx, y0 = q.sy, R = (0.6 * q.foc) / q.z;
+      const x0 = q.sx, y0 = q.sy, R = (wide * q.foc) / q.z;
       if (!q.pt(x - v[6] * L, y - v[7] * L, z - v[8] * L)) continue;
       const dx = q.sx - x0, dy = q.sy - y0, l = Math.hypot(dx, dy);
       if (l > 1.2) {
         const w = (R * 2.3) / 64, nx = (-dy / l) * w, ny = (dx / l) * w;
         c.setTransform(dx / 256, dy / 256, nx, ny, x0 - nx * 32, y0 - ny * 32); c.globalAlpha = Math.min(1, ab * night * o);
-        c.drawImage(this.art.flame, 0, 0);
+        c.drawImage(flame, 0, 0);
       }
-      const g = this.glow.get(255, 176, 96);
+      const g = this.glow.get(h[0], h[1], h[2]);
       this.spot(g, x0 + dx * 0.1, y0 + dy * 0.1, R * 2.1, ab * o * back * 0.95);
-      this.spot(this.glow.get(255, 120, 60), x0 + dx * 0.25, y0 + dy * 0.25, Math.max(3, R * (5 + 6 * p[P.NI])), ab * o * (0.16 + 0.3 * p[P.NI]));
+      this.spot(this.glow.get(b.rim[0] * 255, b.rim[1] * 255, b.rim[2] * 255), x0 + dx * 0.25, y0 + dy * 0.25, Math.max(3, R * (5 + 6 * p[P.NI])), ab * o * (0.16 + 0.3 * p[P.NI]));
     }
   }
 
+  private wt = [0, 0, 0];
   private trail(id: number): void {
     const { sim } = this.S, q = this.proj, c = this.c, T = sim.fx.trails, h = sim.fx.trailHead[id], j = id >> 1, b = id * TL * 4, v = this.v;
     if (T[b + h * 4 + 3] < 0.02 && T[b + ((h + TL - 14) % TL) * 4 + 3] < 0.02) return;
-    qrot(sim.rq, j * 4, id & 1 ? 6.7 : -6.7, 0, 4.4, v, 9);
+    const w = this.wt; sim.tip(j, w); qrot(sim.rq, j * 4, id & 1 ? w[0] : -w[0], w[1], w[2], v, 9);
     if (!q.pt(sim.rpos[j * 3] + v[9], sim.rpos[j * 3 + 1] + v[10], sim.rpos[j * 3 + 2] + v[11])) return;
     const o = this.occ(4); if (o < 0.04) return;
     // soft textured segments: they stay smooth however close the camera flies past
@@ -304,7 +306,7 @@ export class Scene {
     this.mode("lighter");
     if (q.pt(x - vx * l * 6, y - vy * l * 6, z - vz * l * 6)) {
       const dx = q.sx - x0, dy = q.sy - y0, L = Math.hypot(dx, dy);
-      if (L > 1.5) { const w = (R * 2.4) / 64, nx = (-dy / L) * w, ny = (dx / L) * w; c.setTransform(dx / 256, dy / 256, nx, ny, x0 - nx * 32, y0 - ny * 32); c.globalAlpha = a; c.drawImage(this.art.flame, 0, 0); }
+      if (L > 1.5) { const w = (R * 2.4) / 64, nx = (-dy / L) * w, ny = (dx / L) * w; c.setTransform(dx / 256, dy / 256, nx, ny, x0 - nx * 32, y0 - ny * 32); c.globalAlpha = a; c.drawImage(this.art.flame(1), 0, 0); }
     }
     this.spot(this.glow.get(255, 226, 180), x0, y0, R * 4, a); this.spot(this.glow.get(255, 150, 70), x0, y0, R * 12, a * 0.3);
   }
@@ -312,7 +314,7 @@ export class Scene {
   private nav(i: number): void {
     const { sim, p, time } = this.S, v = this.v, q = this.proj, a = i * 3, k = p[P.NI];
     this.mode("lighter");
-    const L = [-6.72, 0, 4.1, 255, 40, 30, 6.72, 0, 4.1, 40, 255, 110, 0, 1.0, 7.4, 255, 255, 255];
+    const w = this.wt; sim.tip(i, w); const L = [-w[0], w[1], w[2] - 0.4, 255, 40, 30, w[0], w[1], w[2] - 0.4, 40, 255, 110, 0, 1.0, JETS[sim.kits[i].jet].noz[2] - 1, 255, 255, 255];
     for (let n = 0; n < 18; n += 6) {
       if (n === 12 && (time * 1.05 + i * 0.37) % 1 > 0.07) continue;
       qrot(sim.rq, i * 4, L[n], L[n + 1], L[n + 2], v, 9);
@@ -385,7 +387,7 @@ export class Scene {
       const drop = (gy: number, gx: number, gz: number, al: number, flat: boolean) => {
         const h = y - gy, w = 12 + h * 0.012;
         for (let n = 0; n < 2; n++) { const e = n ? f : r, m = n ? -w : w, ax = (e[0] - (lx * e[1]) / ly) * m, az = (e[2] - (lz * e[1]) / ly) * m; v[n * 3] = ax; v[n * 3 + 2] = az; v[n * 3 + 1] = flat ? 0 : sim.ground(gx + ax, gz + az) - gy; }
-        this.quad(h < 190 ? this.art.shadowNear : this.art.shadowFar, gx, gy + 0.3, gz, al);
+        this.quad(this.art.shadow(sim.kits[i].jet, h >= 190), gx, gy + 0.3, gz, al);
       };
       let t = 0; for (let n = 0; n < 5; n++) t = (y - sim.ground(x - lx * t, z - lz * t)) / ly;
       const gx = x - lx * t, gz = z - lz * t, gy = sim.ground(gx, gz), h = y - gy;
@@ -514,7 +516,7 @@ export class Scene {
     for (const i of order) if (i >= 0) { const o = i * LS, f = (L[o + 7] / L[o + 8]) ** 1.5; put(L[o], L[o + 1], L[o + 2], L[o + 3] * f, L[o + 4] * f, L[o + 5] * f, L[o + 6]); }
     let fl = -1; for (let i = 0; i < NF; i++) if (sim.flr[i * FS + 6] > 0.5) { fl = i; break; }
     if (fl >= 0) { const o = fl * FS; put(sim.flr[o], sim.flr[o + 1], sim.flr[o + 2], 16, 13, 8, 75); }
-    if (sim.ab[0] > 0.2 && sim.st[0] === ST.FLY && sim.agl[0] < 260) put(sim.pos[0], sim.pos[1] - 2, sim.pos[2], 9 * sim.ab[0], 4 * sim.ab[0], 1.4 * sim.ab[0], 42);
+    if (sim.ab[0] > 0.2 && sim.st[0] === ST.FLY && sim.agl[0] < 260) { const b = BURNERS[sim.kits[0].burner].glow, e = 7.6 * sim.ab[0]; put(sim.pos[0], sim.pos[1] - 2, sim.pos[2], b[0] * e, b[1] * e, b[2] * e, 42); }
     p[P.NL] = n;
   }
 }

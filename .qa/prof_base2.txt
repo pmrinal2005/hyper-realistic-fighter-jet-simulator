@@ -1,0 +1,44 @@
+MAIN
+ 36.1%  (program):-1:-1
+ 24.4%  wasm-function[7]:0:29882
+  8.9%  (idle):-1:-1
+  5.8%  putImageData:-1:-1
+  5.5%  wasm-function[8]:0:36451
+  3.9%  wasm-function[5]:0:25171
+  1.9%  (garbage collector):-1:-1
+  1.4%  fillText:-1:-1
+  1.1%  put:122:205906
+  1.0%  txt:122:7122
+  0.7%  Cf:122:218769
+  0.7%  drawImage:-1:-1
+  0.6%  draw:122:246400
+  0.6%  step:14:97240
+  0.6%  draw:122:276408
+  0.5%  getContext:-1:-1
+  0.4%  font:122:7832
+  0.3%  postMessage:-1:-1
+  0.3%  qB:122:218429
+  0.2%  streaks:122:258498
+  0.2%  world:122:222033
+  0.2%  js-to-wasm:iiiiiiiiiii::0:53660
+  0.2%  requestAnimationFrame:-1:-1
+  0.2%  loop:122:276103
+  0.2%  draw:122:7897
+  0.2%  f:122:8457
+WORKER 0
+ 30.3%  wasm-function[0]:0:322
+ 13.8%  wasm-function[18]:0:53660
+ 11.0%  wasm-function[11]:0:44127
+ 10.8%  (idle):-1:-1
+  9.2%  wasm-function[1]:0:15738
+  6.2%  wasm-function[16]:0:50721
+  4.4%  wasm-function[2]:0:19326
+  2.5%  createImageBitmap:-1:-1
+  1.4%  draw:0:270313
+  1.1%  finish:0:248346
+  1.1%  begin:0:240855
+  1.0%  wasm-function[15]:0:49466
+  0.8%  (garbage collector):-1:-1
+  0.7%  pI.onmessage:0:275933
+WORKER 1
+100.0%  (idle):-1:-1

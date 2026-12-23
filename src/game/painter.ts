@@ -6,7 +6,7 @@ import { canvas, ctx2d } from "./art";
 import type { Bloom, PassJob, SkyMeta } from "./cpuCore";
 import type { Hand } from "./crew";
 import { P } from "./env";
-import { bloomOf } from "./glow";
+import { gather } from "./glow";
 import { clamp, wrapD } from "./math";
 import { J, JOB, RECT } from "./raster";
 import type { Viewer } from "./viewer";
@@ -25,7 +25,14 @@ export interface Sprite {
 /** Outline points in the body frame: hub, wing tips, nose, tail, fin top, belly. */
 const HULL = [0, 0, 1, 6.4, 0, 3, -6.4, 0, 3, 0, 0, -9, 0, 0, 8, 0, 3, 6, 0, -1, 2], BIT = HULL.map((v) => v * 0.36), NP = 7;
 
+/** What an aircraft looks like besides its attitude; any change makes its picture stale. */
+function look(a: Float32Array, o: number): number[] {
+  return [a[o + J.AB], a[o + J.SURF], a[o + J.SURF + 1], a[o + J.SURF + 2], a[o + J.SURF + 3], a[o + J.HIDE], a[o], a[o + J.SWEEP], a[o + J.TYPE] * 100 + a[o + J.TEX], a[o + J.DMG] * 4, a[o + J.CANARD], a[o + J.VEC], a[o + J.REV], (a[o + J.ACC] * 3.1 + a[o + J.ACC + 1] * 5.7 + a[o + J.ACC + 2] * 9.3 + a[o + J.CAN] * 2.3 + a[o + J.CAN + 2] * 4.1 + a[o + J.BURN] * 1.7 + a[o + J.BURN + 2] * 3.7 + a[o + J.MIRROR]) * 10];
+}
+
 export class Painter {
+  /** Longest wait for a picture that still fits, in multiples of what a batch costs. 0 = none. */
+  thrift = 0;
   /** Smoothed wall time of a pass, of a sky and of an aircraft batch, ms; and how many there have been. */
   passMs = 70; skyMs = 60; jetMs = 6; passes = 0; skies = 0;
   /** Texels and worker milliseconds of the last pass, for diagnostics. */
@@ -36,7 +43,7 @@ export class Painter {
   glare = 1; passGap = 60; skyGap = 420; jetGap = 16;
   private sprites = new Map<number, Sprite>();
   private pass: { id: number; p: Float64Array; left: number; t0: number; bins: Bloom[]; tx: number; ms: number } | null = null;
-  private id = 0; private t0 = -1e9; private hold = true; private bloom: Bloom | null = null; private bufs: (ArrayBuffer | null)[]; private lut: Float32Array | null = null; private lutFor = [false, false, false];
+  private id = 0; private t0 = -1e9; private hold = true; private bloom: PassJob["glow"] = null; private bufs: (ArrayBuffer | null)[]; private lut: Float32Array | null = null; private lutFor = [false, false, false];
   private sky: SkyMeta | null = null; private skyBusy = 0; private skyT = -1e9; private skyAx = [0, 0, 0];
   private jetBusy = false; private jetT = 0; private jetId = 0; private req = new Map<number, { pts: Float64Array; state: number[] }>(); private want = new Float32Array(60 * JOB); private at = new Float64Array(NP * 2);
   private last = new Float64Array(12); private om = [0, 0, 0]; private vel = [0, 0, 0];
@@ -75,7 +82,7 @@ export class Painter {
     const v = this.viewer!, b = this.pass; this.track(p, dt, cut);
     if (b && b.left === 0) {
       v.swap(); this.pass = null; this.passes++; this.hold = false; this.work.tx = b.tx; this.work.ms = b.ms;
-      this.bloom = this.glare > 0 ? bloomOf(b.bins, b.p, this.glare) : null;
+      this.bloom = this.glare > 0 ? { bins: gather(b.bins), p: b.p, k: this.glare } : null;
     }
     const l = v.lay;
     if (cut) this.hold = true;
@@ -84,13 +91,14 @@ export class Painter {
       // shade from where the camera will be in the middle of the time this pass is on screen
       q[0] += this.vel[0] * lead; q[2] += this.vel[2] * lead; q[1] = Math.max(this.ground(q[0], q[2]) + 2.5, p[1] + this.vel[1] * lead);
       const views = this.views(p, T), n = this.pool.length, id = ++this.id; this.t0 = now; this.pass = { id, p: q, left: n, t0: now, bins: [], tx: 0, ms: 0 };
-      for (let i = 0; i < n; i++) { const job: PassJob = { id, p: q, views, sky: this.sky, bloom: this.bloom, i, n }, buf = this.bufs[i], m: PassMsg = { k: "p", job, lut, buf }; this.bufs[i] = null; this.pool[i].w.postMessage(m, buf ? [buf] : []); }
+      for (let i = 0; i < n; i++) { const job: PassJob = { id, p: q, views, sky: this.sky, bloom: null, glow: this.bloom, i, n }, buf = this.bufs[i], m: PassMsg = { k: "p", job, lut, buf }, t: Transferable[] = buf ? [buf] : []; if (n === 1 && this.bloom) t.push(this.bloom.bins.d.buffer as ArrayBuffer); this.bufs[i] = null; this.pool[i].w.postMessage(m, t); }
+      this.bloom = null;
     }
     return !this.hold && v.ready;
   }
   private gotPass(m: PassReply): void {
     this.bufs[m.i] = m.share.buf; const b = this.pass; if (!b || m.id !== b.id) return;
-    this.viewer!.put(m.share); b.bins.push(m.share.bins); b.tx += m.share.tx; b.ms += m.share.ms;
+    this.viewer!.put(m.share, this.pool.length); b.bins.push(m.share.bins); b.tx += m.share.tx; b.ms += m.share.ms;
     if (--b.left === 0) this.passMs += (Math.min(400, performance.now() - b.t0) - this.passMs) * 0.25;
   }
 
@@ -126,16 +134,18 @@ export class Painter {
   }
   /** Re-poses every aircraft for this frame and has the ones drawn again that no longer fit. */
   jets(jobs: Float32Array, n: number, p: Float64Array, VW: number, VH: number, foc: number, now: number, ground: number[] | null): void {
-    const L = this.list, W = this.want; L.length = 0; let k = 0; const idle = !this.jetBusy && now - this.jetT >= this.jetGap;
+    const L = this.list, W = this.want; L.length = 0; let k = 0, worst = 0; const late = now - this.jetT, idle = !this.jetBusy && late >= this.jetGap;
     for (let i = 0; i < n; i++) {
-      const o = i * JOB, tag = jobs[o + J.TAG], ok = this.outline(jobs, o, p, foc, VW / 2, VH / 2), s = this.sprites.get(tag), st = [jobs[o + J.AB], jobs[o + J.SURF], jobs[o + J.SURF + 1], jobs[o + J.SURF + 2], jobs[o + J.SURF + 3], jobs[o + J.HIDE], jobs[o], jobs[o + J.SWEEP], jobs[o + J.TYPE] * 100 + jobs[o + J.TEX], jobs[o + J.DMG] * 4];
-      let stale = true;
+      const o = i * JOB, tag = jobs[o + J.TAG], ok = this.outline(jobs, o, p, foc, VW / 2, VH / 2), s = this.sprites.get(tag), st = look(jobs, o);
+      let stale = true, err = 99;
       if (s) {
-        s.seen = now; const err = ok ? this.fit(s) : 99, own = tag === 0; s.z = Math.max(0.6, jobs[o + 1] * p[9] + jobs[o + 2] * p[10] + jobs[o + 3] * p[11] - (own ? 6 : 2));
-        let d = 0; for (let q = 0; q < st.length; q++) d = Math.max(d, Math.abs(st[q] - s.state[q])); stale = err > (own ? 0.7 : 0.55) || d > 0.05 || now - s.born > 420; if (!s.gone) L.push(s);
+        s.seen = now; err = ok ? this.fit(s) : 99; const own = tag === 0; s.z = Math.max(0.6, jobs[o + 1] * p[9] + jobs[o + 2] * p[10] + jobs[o + 3] * p[11] - (own ? 6 : 2));
+        let d = 0; for (let q = 0; q < st.length; q++) d = Math.max(d, Math.abs(st[q] - s.state[q])); stale = err > (own ? 0.7 : 0.55) || d > 0.05 || now - s.born > 420; if (d > 0.3) err = 99; if (!s.gone) L.push(s);
       }
-      if (stale && idle && k < 60) { W.set(jobs.subarray(o, o + JOB), k++ * JOB); this.req.set(tag, { pts: this.at.slice(), state: st }); }
+      if (stale && idle && k < 60) { W.set(jobs.subarray(o, o + JOB), k++ * JOB); this.req.set(tag, { pts: this.at.slice(), state: st }); worst = Math.max(worst, err); }
     }
+    // pictures that still fit well can wait a little: the shading worker has better things to do
+    if (k && worst < 4 && late < this.jetMs * this.thrift) { k = 0; this.req.clear(); }
     for (const [tag, s] of this.sprites) if (now - s.seen > 500) { this.drop(s); this.sprites.delete(tag); }
     if (k) {
       const m: JetMsg = { k: "j", id: ++this.jetId, p, VW, VH, foc, jobs: W.slice(0, k * JOB), n: k, lut: this.lutFor[2] ? this.lut : null, ground }; this.lutFor[2] = false; this.jetBusy = true; this.jetT = now; this.aux.w.postMessage(m, [m.jobs.buffer as ArrayBuffer]);

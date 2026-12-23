@@ -7,6 +7,7 @@ const { WebSocketServer } = require("ws");
 const MAX_PLAYERS = 12;
 const MAX_ROOMS = 500;
 const EMPTY_ROOM_TTL = 60_000; // keep an empty room briefly so drops can reconnect
+const BIOMES = 20;
 const RATE = 90; // messages per second per client
 const BURST = 180;
 const CODE = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O or 1/I
@@ -32,7 +33,8 @@ function createRelay({ server, path }) {
   const cleanName = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 12);
   const cleanCfg = (c = {}, old = {}) => ({
     seed: old.seed ?? int(c.seed, 1, 2147483646, 1 + Math.floor(Math.random() * 1e9)),
-    biome: int(c.biome, 0, 7, old.biome ?? 7),
+    biome: int(c.biomeId ?? c.biome, 0, BIOMES - 1, old.biome ?? 7),
+    biomeId: int(c.biomeId ?? c.biome, 0, BIOMES - 1, old.biome ?? 7),
     weather: int(c.weather, 0, 5, old.weather ?? 1),
     weatherAuto: !!(c.weatherAuto ?? old.weatherAuto),
     tod: num(c.tod, 0, 24, old.tod ?? 17.9),
@@ -40,6 +42,10 @@ function createRelay({ server, path }) {
     bots: int(c.bots, 0, 8, old.bots ?? 3),
     skill: int(c.skill, 0, 2, old.skill ?? 1),
   });
+
+  /** Aircraft, paint, trim, glass, burner, loadout and tail number, as small integers; clients map them to what they know. */
+  const cleanKit = (k) => (k && typeof k === "object" ? { aircraftId: int(k.aircraftId, 0, 31, 0), liveryId: int(k.liveryId, 0, 31, 0), accentId: int(k.accentId, 0, 31, 0), canopyId: int(k.canopyId, 0, 31, 0), burnerId: int(k.burnerId, 0, 31, 0), specId: int(k.specId, 0, 31, 0), tail: int(k.tail, 0, 99, 7) } : null);
+  const card = ({ id, name, accent, kit }) => (kit ? { id, name, accent, kit } : { id, name, accent });
 
   function newCode() {
     for (let n = 0; n < 50; n++) {
@@ -114,18 +120,21 @@ function createRelay({ server, path }) {
         const names = new Set([...room.players.values()].map((p) => p.name));
         let name = cleanName(m.name) || `VIPER-${accent + 1}`;
         for (let n = 2; names.has(name) && n < 30; n++) name = `${name.replace(/-\d+$/, "").slice(0, 9)}-${n}`;
-        const me = { ws, id: ws.id, name, accent };
+        const me = { ws, id: ws.id, name, accent, kit: cleanKit(m.kit) };
         room.players.set(ws.id, me);
         room.emptyAt = 0;
         if (!room.host || !room.players.has(room.host)) room.host = ws.id;
-        send(ws, { t: "welcome", id: ws.id, room: room.code, cfg: room.cfg, clock: (now - room.born) / 1000, host: room.host, accent, name, players: [...room.players.values()].filter((p) => p.id !== ws.id).map(({ id, name, accent }) => ({ id, name, accent })) });
-        cast(room, { t: "join", id: me.id, name: me.name, accent: me.accent }, ws);
+        send(ws, { t: "welcome", id: ws.id, room: room.code, cfg: room.cfg, clock: (now - room.born) / 1000, host: room.host, accent, name, players: [...room.players.values()].filter((p) => p.id !== ws.id).map(card) });
+        cast(room, { t: "join", ...card(me) }, ws);
       } else if (m.t === "cfg" && ws.room) {
         // Weather, clock and bot changes are shared by the whole room.
         const room = ws.room, clock = (now - room.born) / 1000;
         if (m.cfg && m.cfg.rebase) room.born = now; // restart the phase of auto-cycles
         room.cfg = cleanCfg(m.cfg, room.cfg);
         cast(room, { t: "cfg", cfg: room.cfg, clock: m.cfg && m.cfg.rebase ? 0 : clock, by: ws.id });
+      } else if (m.t === "kit" && ws.room) {
+        const me = ws.room.players.get(ws.id), kit = cleanKit(m.kit);
+        if (me && kit) { me.kit = kit; cast(ws.room, { t: "kit", id: ws.id, kit }, ws); }
       } else if (m.t === "ping") {
         send(ws, { t: "pong", s: m.s, clock: ws.room ? (now - ws.room.born) / 1000 : 0 });
       }

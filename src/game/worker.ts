@@ -4,6 +4,8 @@ import { Atmosphere } from "./atmosphere";
 import { bakeCloudLight, bakeSun, CF, CH, cloudProfile, halfVolume, lightDetail, makeCirrus, makeCloudField, makeDetail, makeWaves, makeWisps, mipsU16 } from "./bake";
 import { Sky, Strip, type PassJob, type Share, type SkyJob, type SkyMeta } from "./cpuCore";
 import { solveSky } from "./env";
+import { bloomOf } from "./glow";
+import type { Kit } from "./hangar";
 import { apply, applySun, lightParts, MAP, MIRROR, reliefParts, RN, skyPart, sunMips, worldParts, type Part } from "./native";
 import { JetRaster, RECT } from "./raster";
 import { carve, fineRows, finish, macroRows, setup, type Carved, type Fine, type Setup, type WorldData } from "./worldgen";
@@ -26,8 +28,11 @@ export interface SkyReply { k: "y"; meta: SkyMeta | null; ms: number }
 const SLICE = 3;
 let strip: Strip | null = null, sky: Sky | null = null, ras: JetRaster | null = null, told = false, skyPeers: MessagePort[] = [], skyLit = false, pass: PassMsg | null = null, jets: JetMsg | null = null, queued = false, turn = 0, lut: Float32Array | null = null, envAt = -1e9, plain = false;
 const chan = new MessageChannel(), tint = new Float32Array([0.05, 0.06, 0.05]);
+let rest = 0; const nap = typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new SharedArrayBuffer(4)) : null;
 const pump = (): void => { if (!queued) { queued = true; chan.port2.postMessage(0); } };
 chan.port1.onmessage = () => {
+  // step aside while the browser puts the finished frame on screen: on two cores it needs one of them for a moment
+  if (rest > 0) { const ms = Math.min(4, rest); rest = 0; if (nap) Atomics.wait(nap, 0, 0, ms); }
   queued = false; const until = performance.now() + SLICE;
   if (jets) { const m = jets; jets = null; drawJets(m); }
   else if (strip?.busy && (!sky?.busy || turn++ % 3 > 0)) { if (strip.step(until)) { const m = pass!, share = strip.finish(m.buf); pass = null; g.postMessage({ k: "d", id: m.job.id, i: m.job.i, share } satisfies PassReply, [share.buf, share.bins.d.buffer as ArrayBuffer]); } }
@@ -90,7 +95,7 @@ function handle(m: Req): void {
     }
     case "peer": (m.port as MessagePort).onmessage = (e) => fromPeer(e.data as PeerMsg); told = false; return reply({});
     case "tint": { if (strip?.ready) strip.groundTint(m.p as Float64Array, tint); return reply({ c: Array.from(tint) }); }
-    case "livery": (ras ??= new JetRaster(plain)).texture(m.slot as number, m.px as Uint8ClampedArray); return reply({});
+    case "livery": (ras ??= new JetRaster(plain)).texture(m.slot as number, m.kit as Kit, m.quick === true); return reply({});
     case "macro": { const r = macroRows(setupFor(seed), j0, j1); return reply({ ...r }, own(r.h, r.hard, r.river)); }
     case "fineInit": fi = m as unknown as typeof fi; return reply({});
     case "fine": { if (!fi) return reply({}); const r = fineRows(setupFor(fi.seed), fi.h, fi.carved, fi.river, j0, j1); return reply({ ...r }, own(r.height, r.albedo, r.ao, r.emis)); }
@@ -134,7 +139,8 @@ function handle(m: Req): void {
 
 g.onmessage = (e: MessageEvent) => {
   const m = e.data as { k: string };
-  if (m.k === "p") { pass = m as PassMsg; if (pass.lut) strip!.setSky(pass.lut); if (!strip!.ready || !strip!.lit) return; strip!.begin(pass.job); pump(); }
+  if (m.k === "h") rest = (m as unknown as { ms: number }).ms;
+  else if (m.k === "p") { pass = m as PassMsg; if (pass.lut) strip!.setSky(pass.lut); if (!strip!.ready || !strip!.lit) return; const j = pass.job; if (j.glow) j.bloom = bloomOf(j.glow.bins, j.glow.p, j.glow.k); strip!.begin(j); pump(); }
   else if (m.k === "j") { jets = m as JetMsg; pump(); }
   else if (m.k === "y") { if (!sky || !skyLit) g.postMessage({ k: "y", meta: null, ms: 0 } satisfies SkyReply); else { sky.begin((m as SkyMsg).job); pump(); } }
   else handle(m as Req);

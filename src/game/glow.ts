@@ -10,13 +10,13 @@ function blur(a: Float32Array, w: number, h: number, ch: number, s: number, t: F
   for (let i = 0; i < w; i++) { const o = i * h * ch; for (let j = 0; j < h; j++) { const u = o + Math.max(0, j - s) * ch, d = o + Math.min(h - 1, j + s) * ch, m = o + j * ch; for (let k = 0; k < ch; k++) a[m + k] = t[m + k] * 0.5 + (t[u + k] + t[d + k]) * 0.25; } }
 }
 
-/** Highlights gathered by every worker -> the glow the next pass should add. */
-export function bloomOf(bins: Bloom[], p: Float64Array, strength = 1): Bloom {
-  const { x, y, w, h } = bins[0], S = w * h, a = new Float32Array(S * 4), t = new Float32Array(S * 4), out = new Float32Array(S * 4), vis = new Float32Array(S);
-  for (let i = 0; i < S; i++) {
-    let n = 0; for (const b of bins) { const k = i * 5; for (let c = 0; c < 4; c++) a[i * 4 + c] += b.d[k + c]; n += b.d[k + 4]; }
-    if (n > 0) { for (let c = 0; c < 4; c++) a[i * 4 + c] /= n; } vis[i] = a[i * 4 + 3];
-  }
+/** Sums what several workers gathered. Runs on the page, so it does no more than that. */
+export function gather(bins: Bloom[]): Bloom { const a = bins[0]; for (let i = 1; i < bins.length; i++) { const b = bins[i].d; for (let k = 0; k < a.d.length; k++) a.d[k] += b[k]; } return a; }
+
+/** Gathered highlights -> the glow the next pass should add. Runs on the shading workers. */
+export function bloomOf(bins: Bloom, p: Float64Array, strength = 1): Bloom {
+  const { x, y, w, h, d: b } = bins, S = w * h, a = new Float32Array(S * 4), t = new Float32Array(S * 4), out = new Float32Array(S * 4), vis = new Float32Array(S);
+  for (let i = 0; i < S; i++) { const k = i * 5, n = b[k + 4]; if (n > 0) for (let c = 0; c < 4; c++) a[i * 4 + c] = b[k + c] / n; vis[i] = a[i * 4 + 3]; }
   // a tight core, then a wide veil
   blur(a, w, h, 4, 1, t); for (let i = 0; i < S * 4; i++) out[i] = a[i] * 0.1 * strength;
   blur(a, w, h, 4, 2, t); blur(a, w, h, 4, 4, t); for (let i = 0; i < S * 4; i++) out[i] += a[i] * 0.085 * strength;

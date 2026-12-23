@@ -1,0 +1,2 @@
+BASE 720p fps 58.5 avg 17.10 p95 23.5 p99 38.5 max 85.4 | sim 0.79 draw 7.54 | scale 1.00 lvl 1 pass 99 jet 5.8 sky 191 n 149 | load 13.3s | errs 0 
+BASE 1080p fps 56.5 avg 17.69 p95 27.1 p99 36.8 max 43.1 | sim 0.95 draw 7.25 | scale 0.72 lvl 2 pass 136 jet 9.8 sky 245 n 128 | load 13.7s | errs 0 

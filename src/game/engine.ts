@@ -6,13 +6,15 @@ import { Sound } from "./audio";
 import { CGAIN, CH, CN, cloudProfile, CTILE } from "./bake";
 import { Camera, VIEW } from "./camera";
 import { BIOME } from "./biomes";
-import { ACCENTS, FRIEND, TIMES, WORLD } from "./config";
+import { FRIEND, TIMES, WEATHERS, WORLD } from "./config";
 import { buildWorld, Hand, type Built } from "./crew";
 import { Env, P, type SkyPack } from "./env";
 import { Fx, LS, MAXL } from "./fx";
 import { GpuWorld } from "./gpu";
 import { FT, Hud, KT } from "./hud";
-import { paintLivery, PART } from "./jetMesh";
+import { cleanKit, fromWire, PF, SWEEP_MAX, tail2, toWire, TRIMS, type Kit } from "./hangar";
+import { PART, pivotOf } from "./jetMesh";
+import { paintKey } from "./livery";
 import { clamp, DEG, mulberry, smooth, wrapD, wrapW } from "./math";
 import { Viewer } from "./viewer";
 import { MiniMap } from "./minimap";
@@ -20,31 +22,36 @@ import { sharedMemory } from "./native";
 import { Net, type Peer, type RoomCfg, type Welcome, type Wire } from "./net";
 import { Painter } from "./painter";
 import { Panel } from "./panel";
-import { J, JOB } from "./raster";
+import { BIG, dress, J, JOB, SLOTS } from "./raster";
 import { Scene, type Bolt } from "./scene";
 import { DS, KIND, MF, MJ, MS, ND, NM, Sim, ST } from "./sim";
 
 export interface Settings {
+  /** -1 = surprise me. */
   region: number;
   /** -1 = auto-cycle, for both. */
   weather: number; time: number;
-  bots: number; skill: number; gcas: boolean; wing: boolean; gfx: "auto" | "ultra" | "performance"; name: string; vol: number;
+  bots: number; skill: number; gcas: boolean; wing: boolean; gfx: "auto" | "ultra" | "performance"; name: string; vol: number; kit: Kit;
 }
+/** Someone in the room, as the lobby shows them. */
+export interface Mate { id: number; name: string; kit: Kit; host: boolean; me: boolean }
 export interface Row { name: string; color: string; kind: string; kills: number; deaths: number; me: boolean }
 export interface Ui {
   phase: "load" | "title" | "fly"; prog: number; msg: string; error: string; paused: boolean; view: number; touch: boolean; sound: boolean; fade: boolean;
   set: Settings; seed: number; room: string; count: number; link: string; feed: { id: number; text: string; color: string }[]; roster: Row[] | null;
   msl: number; flares: number; ammo: number; hull: number; kt: number; mach: number; alt: number; kills: number; fps: number; res: string; gpu: boolean; down: boolean; map: boolean;
+  rails: number; heat: number; jam: boolean; /** Region the showcase is really in, hangar camera, room members, and when the invite was last copied. */ here: number; show: number; crew: Mate[]; copied: number;
 }
 export interface Dom { root: HTMLElement; gl: Cv; view: Cv; panel: Cv; map: Cv }
 
-const lin = (hex: string): number[] => [1, 3, 5].map((i) => (parseInt(hex.slice(i, i + 2), 16) / 255) ** 2.2);
-const ACC = ACCENTS.map(lin), FRI = lin(FRIEND);
-const PIVOT: Record<number, number[]> = {
-  [PART.WING_L]: [-4, 0, 2.2], [PART.WING_R]: [4, 0, 2.2], [PART.FIN_L]: [-2.2, 1.7, 5.2], [PART.FIN_R]: [2.2, 1.7, 5.2], [PART.STAB_L]: [-2.9, 0, 7.4], [PART.STAB_R]: [2.9, 0, 7.4],
-  [PART.NOZZLE]: [0, 0, 7.4], [PART.CANOPY]: [0, 1, -5.2], [PART.FLAP_L]: [-4, 0, 4.4], [PART.FLAP_R]: [4, 0, 4.4],
-};
 const SHARD = [PART.FLAP_L, PART.STAB_R, PART.FIN_L];
+const cleanName = (s: unknown): string => (typeof s === "string" ? s.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 12) : "");
+/** Stored settings from any earlier version, made whole. */
+function sane(s: Partial<Settings>): Settings {
+  const n = (v: unknown, lo: number, hi: number, d: number) => (typeof v === "number" && Number.isFinite(v) ? clamp(Math.round(v), lo, hi) : d);
+  return { region: n(s.region, -1, BIOME.length - 1, 7), weather: n(s.weather, -1, WEATHERS.length - 1, 1), time: n(s.time, -1, TIMES.length - 1, 3), bots: n(s.bots, 0, 8, 3), skill: n(s.skill, 0, 2, 1), gcas: s.gcas === true, wing: s.wing === true, gfx: s.gfx === "ultra" || s.gfx === "performance" ? s.gfx : "auto", name: cleanName(s.name), vol: typeof s.vol === "number" ? clamp(s.vol, 0, 1) : 0.7, kit: cleanKit(s.kit) };
+}
+const dice = (): number => Math.floor(Math.random() * BIOME.length);
 const START_AUTO = 16.4;
 /** Slots: 0 player, 1-8 bots, 9 wingman, 10+ remote pilots. */
 const REMOTE0 = 10;
@@ -83,7 +90,7 @@ export class Engine {
   /** World detail: shaded texels per canvas pixel. */
   scale = 0.7;
   /** Inner resolution of the display (0 full, 1 two thirds, 2 half), share of late frames, main-thread work per frame, refresh interval. */
-  level = 0; private late = 0; private busy = 6; private best = 16.7; private calm = 0; private bar = 0; private barT = 0; private sizeT = 0; private seen = 0;
+  level = 0; private late = 0; private busy = 6; private best = 16.7; private calm = 0; private bar = 0; private barT = 0; private sizeT = 0; private seen = 0; private idle = false; private hush = 0; private room4 = { x: 0, y: 0, w: 1, h: 1 }; private glass: number[][] = [];
   private tier = 0; private gn = 0; private frames = 0; private fpsT = 0;
   private last = 0; private tick = 0; private raf = 0; private skip = 0; private dirty = 4; private drawn = 0; private jump = true;
   /** Panel paint job kept in the picture: -1 none. */
@@ -107,10 +114,11 @@ export class Engine {
     const touch = matchMedia("(pointer: coarse)").matches;
     this.ui = {
       phase: "load", prog: 0, msg: "Starting engines", error: "", paused: false, view: VIEW.CHASE, touch, sound: false, fade: false,
-      set: { region: 7, weather: 1, time: 3, bots: 3, skill: 1, gcas: false, wing: false, gfx: "auto", name: "", vol: 0.7, ...set },
+      set: sane(set),
       seed: Number(new URLSearchParams(location.search).get("seed")) || 20260, room: "", count: 1, link: "", feed: [], roster: null,
-      msl: 15, flares: 6, ammo: 520, hull: 100, kt: 0, mach: 0, alt: 0, kills: 0, fps: 60, res: "", gpu: false, down: false, map: true,
+      msl: 15, flares: 6, ammo: 520, hull: 100, kt: 0, mach: 0, alt: 0, kills: 0, fps: 60, res: "", gpu: false, down: false, map: true, rails: 4, heat: 0, jam: false, here: 7, show: 0, crew: [], copied: 0,
     };
+    this.ui.here = this.ui.set.region < 0 ? dice() : this.ui.set.region;
     this.panel = new Panel(el.panel); this.map = new MiniMap(el.map);
     this.sound.vol = this.ui.set.vol;
   }
@@ -127,16 +135,15 @@ export class Engine {
       this.vc = this.el.view.getContext("2d", { alpha: !!this.gpu })!;
       if (this.gpu) { const ch = new MessageChannel(); this.gpu.listen(ch.port1); await this.baker.call({ k: "peers", ports: [] }); void this.baker.call({ k: "raw", port: ch.port2 }, [ch.port2]); }
       else {
-        this.viewer = await Viewer.create(plain);
+        this.viewer = await Viewer.create(plain, n);
         const mem = q.get("shared") === "0" ? null : sharedMemory(n), ports: MessagePort[] = [], priv: MessagePort[] = [], link = (h: Hand, to: MessagePort[]) => { const ch = new MessageChannel(); void h.call({ k: "peer", port: ch.port1 }, [ch.port1]); to.push(ch.port2); };
         this.pool.forEach((h, i) => { void h.call({ k: "role", mem, i, n, sky: this.small, plain }); link(h, ports); if (!mem && !this.small) link(h, priv); });
         if (!this.small) { void this.aux.call({ k: "role", mem, i: -1, n, sky: true, plain, ports: priv }, priv); link(this.aux, ports); }
         await this.baker.call({ k: "peers", ports, mem, skyLast: !this.small }, ports);
       }
-      this.el.gl.style.display = this.gpu ? "block" : "none";
-      const livery = paintLivery().data; for (const slot of [0, 2]) void this.aux.call({ k: "livery", slot, px: livery });
+      this.el.gl.style.display = this.gpu ? "block" : "none"; this.el.root.dataset.gpu = String(!!this.gpu);
       this.painter = new Painter(this.pool, this.aux, this.viewer, (x, z) => this.sim.ground(x, z));
-      this.painter.jetGap = this.small ? 30 : 14; this.painter.passGap = this.small ? 70 : 55; this.painter.skyGap = this.small ? 460 : 260;
+      this.painter.jetGap = this.small ? 30 : 14; this.painter.passGap = this.small ? 70 : 55; this.painter.skyGap = this.small ? 460 : 260; this.painter.thrift = this.small ? Number(q.get("thrift") ?? 5) : 0; this.hush = this.small ? Number(q.get("hush") ?? 2) : 0;
       this.scene = new Scene(this.vc);
       this.put({ gpu: !!this.gpu });
       this.listen();
@@ -153,14 +160,14 @@ export class Engine {
     this.sim = new Sim({ height: b.height, climate: b.climate, spawn: b.spawn }, this.env, this.fx, {
       sound: (n, x, y, z, g) => this.sfx(n, x, y, z, g), feed: (t, c) => this.feed(t, c), net: (e) => this.tell(e), flash: (t) => { this.note = t; this.noteT = 0; },
     });
-    this.sim.names[0] = this.ui.set.name || "VIPER-1"; this.sim.accent[0] = 255;
+    this.sim.names[0] = this.ui.set.name || "VIPER-1"; this.sim.equip(0, this.ui.set.kit); this.plate();
     this.sim.cloudFn = (x, y, z) => {
       const w = this.env.w, l = (((y - w.base) / (w.top - w.base)) * CH) | 0; if (l < 0 || l >= CH) return 0;
       const i = Math.floor(((x + this.env.windX) / CTILE) * CN) & (CN - 1), j = Math.floor(((z + this.env.windZ) / CTILE) * CN) & (CN - 1);
       return clamp((b.cloud[(j * CN + i) * CH + l] / 255 - this.thr[l]) * CGAIN, 0, 1);
     };
     this.panel.setTopo(b.topo); this.map.setTopo(b.topo);
-    this.environment(true); this.sim.teleport(this.ui.set.region); this.cam.view = VIEW.ORBIT; this.cam.snap(this.sim);
+    this.environment(true); this.sim.teleport(this.ui.here); this.cam.view = VIEW.ORBIT; this.coat(); this.cam.snap(this.sim);
     this.put({ prog: 0.94, msg: "Lighting the scene" });
     this.env.tick(0, this.tod0, this.wx0, seed); this.env.locate(b.climate, this.sim.pos[0], this.sim.pos[2]);
     this.sunDir = [0, 0, 0]; this.cldKey.fill(9);
@@ -174,19 +181,19 @@ export class Engine {
     this.put({ prog: 1 });
   }
 
-  dispose(): void { this.stopped = true; cancelAnimationFrame(this.raf); for (const f of this.off) f(); this.net?.close(); this.sound.toggle(false); for (const h of this.pool) h.w.terminate(); this.aux?.w.terminate(); this.baker?.w.terminate(); }
+  dispose(): void { this.stopped = true; clearTimeout(this.fine); cancelAnimationFrame(this.raf); for (const f of this.off) f(); this.net?.close(); this.sound.toggle(false); for (const h of this.pool) h.w.terminate(); this.aux?.w.terminate(); this.baker?.w.terminate(); }
 
   // ── settings: the title card, the pause menu and rooms all come through here ─
-  set(p: Partial<Settings>): void {
-    const s = { ...this.ui.set, ...p }, title = this.ui.phase === "title";
+  set(p: Partial<Omit<Settings, "kit">> & { kit?: Partial<Kit> }): void {
+    const old = this.ui.set, s: Settings = { ...old, ...p, name: p.name !== undefined ? cleanName(p.name) : old.name, kit: p.kit ? cleanKit({ ...old.kit, ...p.kit }) : old.kit }, title = this.ui.phase === "title";
     this.put({ set: s });
-    try { localStorage.setItem("patrol", JSON.stringify({ ...s })); } catch { /* private mode */ }
-    if (p.vol !== undefined) this.sound.volume(p.vol);
+    try { localStorage.setItem("patrol", JSON.stringify(s)); } catch { /* private mode */ }
+    if (p.vol !== undefined) this.sound.volume(s.vol);
     if (p.gfx !== undefined) this.gn = 0;
-    if (p.name !== undefined && this.sim) this.sim.names[0] = p.name || "VIPER-1";
+    if (p.kit || p.name !== undefined) { if (this.sim) { this.sim.names[0] = s.name || "VIPER-1"; if (p.kit) { this.sim.equip(0, s.kit); this.coat(); this.net?.kit(toWire(s.kit)); this.crew(); } } this.plate(); }
     if (!this.sim || this.ui.phase === "load") return;
     this.dirty = 12;
-    if (p.region !== undefined) this.warp(p.region);
+    if (p.region !== undefined) { const r = s.region < 0 ? dice() : s.region; this.put({ here: r }); this.warp(r); if (this.net && this.sim.isHost) this.net.setCfg({ biome: r, biomeId: r }); }
     const wx = p.weather !== undefined, tm = p.time !== undefined, bt = p.bots !== undefined || p.skill !== undefined;
     if (this.net) {
       if (wx || tm || bt) this.net.setCfg({ ...(wx ? { weather: s.weather < 0 ? 1 : s.weather, weatherAuto: s.weather < 0 } : {}), ...(tm ? { tod: s.time < 0 ? START_AUTO : TIMES[s.time].h, todAuto: s.time < 0 } : {}), ...(bt ? { bots: s.bots, skill: s.skill } : {}), rebase: (tm && s.time < 0) || (wx && s.weather < 0) });
@@ -196,6 +203,27 @@ export class Engine {
     }
     this.sim.gcas = s.gcas;
   }
+  /** Hangar camera: orbit, nose, top or exhaust. */
+  show(mode: number): void { this.cam.show = mode; this.put({ show: mode }); }
+  /** Lights the burner and works the wings while the page shows them off. */
+  demo = false;
+
+  // ── paint: slot 0 belongs to the player, the others are shared by everybody with the same paint job ─
+  private coated = ""; private coating = false; private fine = 0; private rev = new Float32Array(SLOTS); private coats = new Map<string, { slot: number; used: number }>();
+  /** Repaints the player's aircraft: a quick coat at once, the full one when the choice has settled. */
+  private coat(): void {
+    const k = this.ui.set.kit, key = paintKey(k); if (this.coating || key === this.coated) return;
+    clearTimeout(this.fine); this.coating = true; this.coated = key;
+    const brush = (quick: boolean, then: () => void) => { this.rev[0]++; void this.aux.call({ k: "livery", slot: 0, kit: k, quick }).then(() => { this.dirty = Math.max(this.dirty, 3); then(); }); };
+    brush(true, () => { this.coating = false; if (paintKey(this.ui.set.kit) !== key) { this.coat(); return; } this.fine = window.setTimeout(() => { if (!this.stopped && this.coated === key) brush(false, () => {}); }, this.ui.phase === "title" ? 420 : 30); });
+  }
+  private slotFor(k: Kit): number {
+    const key = paintKey(k), had = this.coats.get(key); if (had) { had.used = this.frames; return had.slot; }
+    let slot = BIG + this.coats.size; if (slot >= SLOTS) { let old = ""; for (const [q, v] of this.coats) if (!old || v.used < this.coats.get(old)!.used) old = q; slot = this.coats.get(old)!.slot; this.coats.delete(old); }
+    this.coats.set(key, { slot, used: this.frames }); this.rev[slot]++; void this.aux.call({ k: "livery", slot, kit: k }); return slot;
+  }
+  private plate(): void { const s = this.ui.set; this.panel.badge = { text: `${s.name || "VIPER-1"} \u00b7 ${tail2(s.kit.tail)}`, hex: TRIMS[s.kit.trim].hex }; }
+
   private environment(snap: boolean, wx = true, tm = true): void {
     const s = this.ui.set, e = this.env;
     if (wx) { e.weatherAuto = s.weather < 0; this.wx0 = s.weather < 0 ? 1 : s.weather; e.setWeather(this.wx0, snap); if (s.weather < 0) e.clock = 0; }
@@ -211,6 +239,14 @@ export class Engine {
   /** Discards this world and builds another from a new seed. */
   async reseed(seed: number): Promise<void> { cancelAnimationFrame(this.raf); this.env.sky = null; await this.load(seed); this.put({ phase: "title" }); }
 
+  /** Starts the sortie: alone, or into the room whose lobby we are in. */
+  launch(): void {
+    if (this.ui.phase !== "title" || this.ui.link) return; const s = this.ui.set, m = this.sim; m.gcas = s.gcas; m.kills.fill(0); m.deaths.fill(0);
+    if (!this.net) { this.solo(); return; }
+    // stagger arrivals so nobody spawns inside a friend
+    const k = this.slots.size, a = m.netId[0] * 2.1; m.spawnAt(0, m.pos[0] + Math.sin(a) * (300 + k * 160), m.pos[2] + Math.cos(a) * (300 + k * 160), a + 3.1, 700); this.cam.snap(m);
+    m.setBots(s.bots, s.skill, false); for (let i = 1; i <= 8; i++) { m.netId[i] = -100 - i; if (!m.isHost && m.net[i * 11] === 0) m.st[i] = ST.OFF; } this.enter(); this.net.kit(toWire(s.kit));
+  }
   solo(): void {
     const s = this.ui.set; this.sim.online = false; this.sim.isHost = true; this.sim.gcas = s.gcas;
     this.sim.kills.fill(0); this.sim.deaths.fill(0);
@@ -218,17 +254,23 @@ export class Engine {
     this.enter();
   }
   private enter(): void {
-    this.sim.inp.active = false; this.sim.orbit = false; this.since = performance.now(); this.camPick = VIEW.CHASE; this.cam.set(VIEW.CHASE); this.mapOn = true; this.sim.place(0, this.sim.pos[0], this.sim.pos[1], this.sim.pos[2], Math.atan2(this.sim.vel[0], -this.sim.vel[2]));
+    this.demo = false; this.sim.inp.active = false; this.sim.orbit = false; this.since = performance.now(); this.camPick = VIEW.CHASE; this.cam.set(VIEW.CHASE); this.mapOn = true; this.sim.place(0, this.sim.pos[0], this.sim.pos[1], this.sim.pos[2], Math.atan2(this.sim.vel[0], -this.sim.vel[2]));
     this.put({ phase: "fly", paused: false, view: VIEW.CHASE, feed: [], error: "", map: true });
     this.sound.play("click");
   }
   title(): void {
-    this.net?.close(); this.net = null; this.slots.clear(); const s = this.sim;
+    this.drop(); const s = this.sim;
     for (let i = 1; i < MJ; i++) s.st[i] = ST.OFF;
     s.online = false; s.isHost = true; s.orbit = false; s.inp.active = false; if (s.st[0] !== ST.FLY) s.spawnAt(0, s.pos[0], s.pos[2], 0);
-    this.fx.clear(); this.cam.set(VIEW.ORBIT); this.sound.hush(false); this.environment(true); this.sim.accent[0] = 255; this.dirty = 6;
-    this.put({ phase: "title", paused: false, room: "", count: 1, link: "", roster: null, feed: [] });
+    this.fx.clear(); this.cam.set(VIEW.ORBIT); this.sound.hush(false); this.environment(true); this.dirty = 6;
+    this.put({ phase: "title", paused: false, roster: null, feed: [] });
   }
+  /** Leaves the room, if there is one. */
+  private drop(): void {
+    this.net?.close(); this.net = null; for (const k of this.slots.values()) this.sim.st[k] = ST.OFF; this.slots.clear(); this.sim.online = false; this.sim.isHost = true; this.put({ room: "", count: 1, link: "", crew: [] });
+    try { const q = new URLSearchParams(location.search); if (q.has("room")) { q.delete("room"); const t = q.toString(); history.replaceState(null, "", `${location.pathname}${t ? `?${t}` : ""}`); } } catch { /* sandboxed frame */ }
+  }
+  leave(): void { if (this.ui.phase === "title") this.drop(); }
   pause(on = !this.ui.paused): void {
     if (this.ui.phase !== "fly") return;
     this.sim.orbit = on && !!this.net; this.keys.clear(); this.mouse.l = this.mouse.burn = false; this.btn = { boost: false, gun: false, brake: false }; this.dirty = 6; this.last = performance.now();
@@ -311,19 +353,20 @@ export class Engine {
     const { sim, env, cam, p, painter, viewer } = this, frozen = this.ui.paused && !this.net, gap = now - this.last, dt = (this.dt = clamp(gap / 1000, 0.001, 0.12)), t0 = performance.now(), fly = this.ui.phase === "fly";
     // a paused sortie redraws only when something changed, and then barely; the title idles at half rate on weak machines
     if (frozen && this.dirty <= 0 && now - this.drawn < 700) return;
-    if (this.small && !fly && gap < 30 && this.ui.phase === "title") return;
+    // the menu keeps the full refresh rate while there is time to spare, and half of it on machines where the page needs the rest
+    const title = this.ui.phase === "title"; if (title) this.idle = this.idle ? this.busy > 6.5 : this.busy > 9; const half = title && this.idle; if (half && gap < period * 1.7) return;
     this.last = now; this.drawn = now; this.dirty--;
     if (!frozen) {
       this.time += dt; this.noteT += dt; this.controls(now);
       const was = sim.st[0]; sim.advance(dt); if (was === ST.DEAD && sim.st[0] === ST.FLY) { this.snapEx = false; cam.snap(sim); }
-      env.tick(dt, this.tod0, this.wx0, this.ui.seed); this.lightning(dt); this.passes();
+      env.tick(dt, this.tod0, this.wx0, this.ui.seed); this.lightning(dt); this.passes(); if (title) this.flaunt(dt);
       const x = sim.pos[0], z = sim.pos[2]; if (x < 0 || z < 0 || x >= WORLD || z >= WORLD) { const ax = wrapW(x) - x, az = wrapW(z) - z; sim.rebase(ax, az); cam.pos[0] += ax; cam.pos[2] += az; }
       if (this.net) this.beat(now);
     }
     if ((this.frames & 15) === 0) { env.locate(this.built.climate, sim.pos[0], sim.pos[2]); cloudProfile(env.w.cover, env.w.storm, this.thr, this.amb); }
     this.measure();
     const { VW, VH, dpr } = this;
-    cam.side = VW > VH * 1.15 ? 0.27 : 0;
+    if (!fly || this.ui.paused) { if (this.dirty > 0 || this.frames % 8 === 0) this.survey(); if (title) { const F = 0.74 * Math.max(VW, VH * 0.95), q = this.room4; cam.stage((q.x * VW) / F, (q.y * VH) / F, clamp(Math.max((24.5 * F) / (q.w * VW), (12 * F) / (q.h * VH)), 22, 70)); cam.sun = env.sun.useMoon ? env.sun.az + Math.PI : env.sun.az; } } else this.glass.length = 0;
     cam.update(sim, frozen ? 0.0001 : dt, this.time);
     const ck = cam.cockpit, k = smooth(0.02, 0.98, ck), vh = (this.vh = Math.round(VH * (1 - 0.36 * k))), g = this.ui.set.gfx;
     cam.write(p, VW, vh, sim, this.time, env.w.storm * 0.6 * env.inCloud);
@@ -344,11 +387,13 @@ export class Engine {
       // once the cockpit is up its painted parts live in the picture itself; a canvas that is overwritten whole needs no copy of its old contents
       const up = slide > 0.999, v = viewer!; if (slide > 0.002) this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]);
       if (up) { if (this.baked !== this.panel.stamp) { const d = this.panel.still(); this.baked = v.cockpit(d.data, VW, VH, vh) ? this.panel.stamp : -2; } } else { if (this.baked !== -1) { v.cockpit(null); this.baked = -1; } if (vh < VH) v.blank(VW, VH, vh); }
-      c.putImageData(v.render(p, VW, vh, this.level, VH), 0, 0);
+      v.glass = this.glass; c.putImageData(v.render(p, VW, vh, this.level, VH), 0, 0);
       if (ck > 0.5 && env.w.rain > 0.05 && now - this.thumbT > 90) { this.thumbT = now; this.shrink(vh); }
     }
+    // the pause menu frosts everything, so there is nothing to draw on top
+    if (this.ui.paused && this.glass.length) { this.stats(); this.frames++; const all = performance.now() - t0; this.cost[1] = all - this.cost[0]; if (!frozen) this.govern(now, gap, period, all); return; }
     const b = this.bolt; b.t += dt; b.amp = b.t < 0.5 ? Math.max(0, 1 - b.t * 2) * (0.55 + 0.45 * Math.sin(b.t * 70)) : 0;
-    this.scene.draw({ sim, env, p, painter, VW, VH: vh, world: this.gpu ? this.el.gl : this.thumb, grid: !this.gpu, cockpit: ck, budget: this.gpu ? 6e6 : [1.9e6, 1.1e6, 6e5][this.tier], bolt: b.amp > 0 ? b : null, time: this.time, dt, dpr });
+    this.scene.draw({ sim, env, p, painter, VW, VH: vh, world: this.gpu ? this.el.gl : this.thumb, grid: !this.gpu, cockpit: ck, budget: this.gpu ? 6e6 : [1.9e6, 1.1e6, 6e5][this.tier], bolt: b.amp > 0 ? b : null, time: this.time, dt, dpr, holes: title ? this.glass : [] });
     if (fly) {
       const e = this.scene; e.veil(150, 160, 170, this.mist * 0.55 * ck, VW, vh); e.veil(4, 6, 9, sim.gStrain * 1.05, VW, vh); if (sim.gStrain > 0.72) e.veil(4, 6, 9, (sim.gStrain - 0.72) * 3, VW, vh); e.veil(190, 14, 10, sim.redout * 0.72, VW, vh);
       this.hud.draw({ c, sim, proj: this.scene.proj, VW, VH: vh, dpr, view: this.camPick, time: this.time, cur: this.ui.touch || this.ui.paused || !sim.inp.active ? null : { x: this.mouse.x * dpr, y: this.mouse.y * dpr }, note: this.note, noteT: this.noteT, hidden: (x, y, d) => { if (!viewer) return false; viewer.probe(x, y); return viewer.dist < d - 70; } });
@@ -360,8 +405,19 @@ export class Engine {
       this.panel.draw(c, sim, this.time, env.tod, slide, env.flash, this.baked >= 0);
     } else if (ps.visibility !== "hidden") ps.visibility = "hidden";
     if (fly && this.mapOn && this.frames % 4 === 0) this.map.draw(sim, this.time, dt * 4);
-    this.mixer(); this.stats(); this.frames++;
-    const all = performance.now() - t0; this.cost[1] = all - this.cost[0]; if (!frozen) this.govern(now, gap, period, all);
+    this.mixer(); this.stats(); this.frames++; if (this.hush) this.pool[0].w.postMessage({ k: "h", ms: this.hush });
+    const all = performance.now() - t0; this.cost[1] = all - this.cost[0]; if (!frozen) this.govern(now, gap, half ? period * 2 : period, all);
+  }
+  /** Reads from the page where the aircraft has room to stand and which panels are glass. Glass is frosted inside the picture itself: a browser without a GPU would spend several milliseconds a frame on the CSS filter. */
+  survey(): void {
+    const q = this.el.root, W = innerWidth, H = innerHeight, s = q.querySelector("[data-stage]")?.getBoundingClientRect(); this.glass.length = 0;
+    this.room4 = s && s.width > 60 && s.height > 60 ? { x: (s.left + s.right) / 2 / W - 0.5, y: 0.5 - (s.top + s.bottom) / 2 / H, w: s.width / W, h: s.height / H } : { x: 0, y: 0, w: 1, h: 1 };
+    if (!this.gpu) for (const e of Array.from(q.querySelectorAll<HTMLElement>("[data-frost]"))) { const r = e.getBoundingClientRect(), k = this.dpr; if (r.width > 8 && r.height > 8) this.glass.push([Math.round(r.left * k), Math.round(r.top * k), Math.round(r.right * k), Math.round(r.bottom * k), (Number(e.dataset.frost) || 0) * k]); }
+  }
+  /** Shows off what the page is about: burner lit without gaining speed, swing wings at work. */
+  private flaunt(dt: number): void {
+    const s = this.sim; if (s.kits[0].jet === 2) s.sweep[0] = 0.5 - 0.5 * Math.cos(this.time * 0.55);
+    s.ab[0] += ((this.demo || this.cam.show === 3 ? 1 : 0) - s.ab[0]) * Math.min(1, dt * 9); const V = Math.hypot(s.vel[0], s.vel[1], s.vel[2]); if (V > 240) for (let i = 0; i < 3; i++) s.vel[i] *= 240 / V;
   }
   /** A small copy of the view for the drops on the canopy to refract. */
   private shrink(vh: number): void {
@@ -408,9 +464,10 @@ export class Engine {
     for (let i = 0; i < MJ; i++) {
       const s = sim.st[i]; if (s === ST.OFF || s === ST.DEAD || (i === 0 && inside)) continue;
       const o = add(0, sim.rpos[i * 3], sim.rpos[i * 3 + 1], sim.rpos[i * 3 + 2], sim.rq, i * 4, i); if (o < 0) continue;
-      for (let k = 0; k < 5; k++) a[o + J.SURF + k] = sim.surf[i * 5 + k];
-      a[o + J.NOZ] = 0.16 * sim.ab[i] - 0.07 * sim.spool[i] * (1 - sim.ab[i]); a[o + J.AB] = sim.ab[i]; a[o + J.HIDE] = sim.hide[i] | ((~sim.msl[i] & 15) << 13);
-      const col = sim.accent[i] === 255 ? FRI : ACC[sim.accent[i] % 12]; for (let k = 0; k < 3; k++) a[o + J.ACC + k] = col[k]; a[o + J.TEX] = i === 0 ? 0 : 2;
+      const kit = sim.kits[i], S = i * 5, pull = (sim.surf[S] + sim.surf[S + 1]) * 0.5; dress(a, o, kit); for (let k = 0; k < 5; k++) a[o + J.SURF + k] = sim.surf[S + k];
+      const slot = i ? this.slotFor(kit) : 0; a[o + J.TEX] = slot; a[o + J.REV] = this.rev[slot];
+      if (kit.jet === 2) a[o + J.SWEEP] = SWEEP_MAX * sim.sweep[i]; else if (kit.jet === 4) a[o + J.CANARD] = clamp(-pull * 0.85, -0.42, 0.5) + 0.004; else if (kit.jet < 2) a[o + J.VEC] = clamp(pull * 0.6, -0.3, 0.3);
+      a[o + J.NOZ] = 0.16 * sim.ab[i] - 0.07 * sim.spool[i] * (1 - sim.ab[i]); a[o + J.AB] = sim.ab[i]; a[o + J.HIDE] = sim.hide[i] | ((~sim.msl[i] & 255) << 13);
       a[o + J.DMG] = clamp(1 - sim.hull[i] / 100, 0, 1);
     }
     const M = sim.mis; for (let i = 0, o = 0; i < NM; i++, o += MS) if (M[o + MF.LIVE]) add(2, M[o], M[o + 1], M[o + 2], M, o + MF.Q, 100 + i);
@@ -419,7 +476,7 @@ export class Engine {
       if (D[o + 14] <= 0 || D[o + 13] === 100) continue;
       const part = D[o + 13] > 100 ? SHARD[D[o + 13] - 101] : D[o + 13], j = add(3, D[o], D[o + 1], D[o + 2], D, o + 6, 200 + i); if (j < 0) continue;
       let keep = 1 << part; if (part === PART.WING_L) keep |= 1 << PART.FLAP_L; else if (part === PART.WING_R) keep |= 1 << PART.FLAP_R; else if (part === PART.FIN_L) keep |= 1 << PART.RUD_L; else if (part === PART.FIN_R) keep |= 1 << PART.RUD_R;
-      a[j + J.HIDE] = ~keep & 0x1ffff; a[j + J.DMG] = 0.85; const v = PIVOT[part] ?? [0, 0, 0]; for (let k = 0; k < 3; k++) { a[j + J.PIV + k] = v[k]; a[j + J.ACC + k] = 0.2; }
+      const from = D[o + 16], kit = sim.kits[from] ?? sim.kits[0]; dress(a, j, kit); a[j + J.TEX] = from ? this.slotFor(kit) : 0; a[j + J.HIDE] = ~keep & 0x1fffff; a[j + J.DMG] = 0.85; const v = pivotOf(kit.jet, part); for (let k = 0; k < 3; k++) a[j + J.PIV + k] = v[k];
     }
     return n;
   }
@@ -448,15 +505,16 @@ export class Engine {
 
   private stats(): void {
     const n = performance.now(), s = this.sim; if (n - this.fpsT < 200) return;
-    const f = (this.frames - this.lastS) / ((n - this.fpsT) / 1000); this.fpsT = n; this.lastS = this.frames;
-    const u: Partial<Ui> = { msl: s.msl[0], flares: s.flares[0], ammo: s.ammo[0], hull: Math.max(0, Math.round(s.hull[0])), kt: Math.round(s.ias[0] * KT), mach: s.mach[0], alt: Math.round((s.pos[1] * FT) / 100) * 100, kills: s.kills[0], down: s.st[0] !== ST.FLY, fps: this.ui.fps + (f - this.ui.fps) * 0.35, res: `${this.VW} x ${this.vh}` };
+    const f = (this.frames - this.lastS) / ((n - this.fpsT) / 1000); this.fpsT = n; this.lastS = this.frames; const res = `${this.VW} x ${this.vh}`;
+    if (this.ui.phase === "title") { if (res !== this.ui.res) this.put({ res }); return; } // nothing else on the menu moves: no reason to render the page
+    const u: Partial<Ui> = { msl: s.msl[0], flares: s.flares[0], ammo: s.ammo[0], hull: Math.max(0, Math.round(s.hull[0])), kt: Math.round(s.ias[0] * KT), mach: s.mach[0], alt: Math.round((s.pos[1] * FT) / 100) * 100, kills: s.kills[0], down: s.st[0] !== ST.FLY, fps: this.ui.fps + (f - this.ui.fps) * 0.35, res, rails: s.pf[PF.RAILS], heat: Math.round(s.gunH[0] * 25) / 25, jam: s.jam[0] === 1 };
     if (this.ui.roster) u.roster = this.roster();
     const old = this.ui.feed; if (old.length && n - this.lastT > 7000) u.feed = old.slice(1), (this.lastT = n);
     this.put(u);
   }
   private roster(): Row[] {
     const s = this.sim, r: Row[] = [];
-    for (let i = 0; i < MJ; i++) if (i === 0 || s.st[i] !== ST.OFF) r.push({ name: s.names[i] || "VIPER-1", color: s.accent[i] === 255 ? FRIEND : ACCENTS[s.accent[i] % 12], kind: i === 0 ? "You" : s.kind[i] === KIND.BOT ? "Bot" : s.kind[i] === KIND.WING ? "Wingman" : "Pilot", kills: s.kills[i], deaths: s.deaths[i], me: i === 0 });
+    for (let i = 0; i < MJ; i++) if (i === 0 || s.st[i] !== ST.OFF) r.push({ name: s.names[i] || "VIPER-1", color: i && s.team[i] === 0 ? FRIEND : TRIMS[s.kits[i].trim].hex, kind: i === 0 ? "You" : s.kind[i] === KIND.BOT ? "Bot" : s.kind[i] === KIND.WING ? "Wingman" : "Pilot", kills: s.kills[i], deaths: s.deaths[i], me: i === 0 });
     return r.sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
   }
   private feed(text: string, color = "#d9e7ee"): void { if (this.ui.phase !== "fly") return; this.lastT = performance.now(); this.put({ feed: [...this.ui.feed.slice(-3), { id: ++this.feedN, text, color }] }); }
@@ -507,46 +565,48 @@ export class Engine {
   }
 
   // ── rooms ──────────────────────────────────────────────────────────────────
+  /** Opens or joins a room and stays in the menu: its lobby shows who is there, and launch() flies into it. */
   async room(create: boolean, code: string): Promise<void> {
-    const s = this.ui.set; this.put({ error: "", link: create ? "Opening a room" : `Joining ${code}` });
-    const cfg: RoomCfg = { seed: this.ui.seed, biome: s.region, weather: s.weather < 0 ? 1 : s.weather, weatherAuto: s.weather < 0, tod: s.time < 0 ? START_AUTO : TIMES[s.time].h, todAuto: s.time < 0, bots: s.bots, skill: s.skill };
+    const s = this.ui.set, here = this.ui.here; if (this.net) this.drop(); this.put({ error: "", link: create ? "Opening a room" : `Joining ${code}` });
+    const cfg: RoomCfg = { seed: this.ui.seed, biome: here, biomeId: here, weather: s.weather < 0 ? 1 : s.weather, weatherAuto: s.weather < 0, tod: s.time < 0 ? START_AUTO : TIMES[s.time].h, todAuto: s.time < 0, bots: s.bots, skill: s.skill };
     const net = new Net({
-      welcome: (w) => { if (this.net) this.adopt(w); }, join: (q) => { this.peer(q); this.feed(`${q.name} joined`, ACCENTS[q.accent % 12]); }, leave: (id) => this.gone(id), host: (id) => { this.hostId = id; this.sim.isHost = id === this.net?.id; this.feed(this.sim.isHost ? "You are now hosting" : "Host changed"); },
-      cfg: (c, clock) => this.shared(c, clock), frame: (f, a) => this.frame(f, a), clock: (c) => { if (Math.abs(c - this.env.clock) > 0.25) this.env.clock = c; },
-      link: (l) => { this.put({ link: l === "retry" ? "Reconnecting" : l === "down" ? "Offline" : "" }); if (l === "down") { this.feed("Connection lost. Continuing solo.", "#ffb02e"); this.sim.online = false; this.sim.isHost = true; for (const [id] of this.slots) this.gone(id); this.net = null; } },
+      welcome: (w) => { if (this.net) this.adopt(w); }, join: (q) => { this.peer(q); this.feed(`${q.name} joined`, TRIMS[fromWire(q.kit, q.accent).trim].hex); this.net?.kit(toWire(this.ui.set.kit)); }, leave: (id) => this.gone(id), host: (id) => { this.hostId = id; this.sim.isHost = id === this.net?.id; this.crew(); this.feed(this.sim.isHost ? "You are now hosting" : "Host changed"); },
+      cfg: (c, clock) => this.shared(c, clock), frame: (f, a) => this.frame(f, a), clock: (c) => { if (Math.abs(c - this.env.clock) > 0.25) this.env.clock = c; }, kit: (id, k) => this.refit(id, fromWire(k)),
+      link: (l) => { this.put({ link: l === "retry" ? "Reconnecting" : l === "down" ? "Offline" : "" }); if (l === "down") { this.feed("Connection lost. Continuing solo.", "#ffb02e"); const title = this.ui.phase === "title"; for (const [id] of this.slots) this.gone(id); this.drop(); if (title) this.put({ error: "Connection to the room was lost. Solo patrol is ready." }); } },
     });
     try {
-      const w = await net.connect(create, code, s.name, cfg);
+      const w = await net.connect(create, code, s.name, cfg, toWire(s.kit));
       if (w.cfg.seed !== this.built.seed) await this.reseed(w.cfg.seed);
-      this.net = net; this.sim.kills.fill(0); this.sim.deaths.fill(0);
-      this.adopt(w); this.sim.teleport(w.cfg.biome);
-      // stagger arrivals so nobody spawns inside a friend
-      const k = w.players.length, a = k * 2.1; this.sim.spawnAt(0, this.sim.pos[0] + Math.sin(a) * k * 420, this.sim.pos[2] + Math.cos(a) * k * 420, a + 3.1, 700); this.cam.snap(this.sim);
-      this.enter();
+      const b = clamp(Math.round(w.cfg.biomeId ?? w.cfg.biome ?? 7), 0, BIOME.length - 1); this.net = net; this.put({ here: b }); this.adopt(w); this.sim.teleport(b); this.cam.snap(this.sim); this.snapEx = true; this.dirty = 14; net.kit(toWire(s.kit));
       try { history.replaceState(null, "", `${location.pathname}?${new URLSearchParams({ ...Object.fromEntries(new URLSearchParams(location.search)), room: w.room })}`); } catch { /* sandboxed frame */ }
-      if (create) await this.copyLink();
+      this.put({ link: "" }); if (create) await this.copyLink();
     } catch (e) { net.close(); this.put({ error: e instanceof Error ? e.message : String(e), link: "" }); }
   }
-  async copyLink(): Promise<void> { try { const u = new URL(location.href); u.searchParams.set("room", this.ui.room); await navigator.clipboard.writeText(u.toString()); this.feed(`Room ${this.ui.room} link copied`); } catch { this.feed(`Room code ${this.ui.room}`); } }
+  async copyLink(): Promise<void> { try { const u = new URL(location.href); u.searchParams.set("room", this.ui.room); await navigator.clipboard.writeText(u.toString()); this.feed(`Room ${this.ui.room} link copied`); this.put({ copied: Date.now() }); } catch { this.feed(`Room code ${this.ui.room}`); } }
+  private crew(): void {
+    if (!this.net) return; const s = this.sim, me = this.net.id;
+    this.put({ crew: [{ id: me, name: s.names[0], kit: s.kits[0], host: this.hostId === me, me: true }, ...[...this.slots].map(([id, k]) => ({ id, name: s.names[k], kit: s.kits[k], host: id === this.hostId, me: false }))], count: this.slots.size + 1 });
+  }
+  private refit(id: number, k: Kit): void { const n = this.slots.get(id); if (n !== undefined && paintKey(k) + k.trim + k.canopy + k.burner !== paintKey(this.sim.kits[n]) + this.sim.kits[n].trim + this.sim.kits[n].canopy + this.sim.kits[n].burner) { this.sim.equip(n, k); this.crew(); } }
 
   private adopt(w: Welcome): void {
-    const s = this.sim; s.online = true; s.netId[0] = w.id; s.names[0] = w.name; s.accent[0] = w.accent; this.hostId = w.host; s.isHost = w.host === w.id;
+    const s = this.sim; s.online = true; s.netId[0] = w.id; s.names[0] = w.name; this.hostId = w.host; s.isHost = w.host === w.id;
     for (const id of [...this.slots.keys()]) if (!w.players.some((q) => q.id === id)) this.gone(id);
     for (const q of w.players) this.peer(q);
-    this.shared(w.cfg, w.clock); this.put({ room: w.room, count: w.players.length + 1 });
+    this.shared(w.cfg, w.clock); this.put({ room: w.room }); this.crew();
   }
   private shared(c: RoomCfg, clock: number): void {
     const e = this.env, s = this.sim, set = { ...this.ui.set, weather: c.weatherAuto ? -1 : c.weather, time: c.todAuto ? -1 : Math.max(0, TIMES.findIndex((t) => Math.abs(t.h - c.tod) < 0.05)), bots: c.bots, skill: c.skill };
     e.weatherAuto = c.weatherAuto; e.todAuto = c.todAuto; this.wx0 = c.weather; this.tod0 = c.tod; e.clock = clock; if (!c.weatherAuto) e.setWeather(c.weather); if (!c.todAuto && Math.abs(e.tod - c.tod) > 0.01) { e.tod = c.tod; this.snapEx = true; }
-    s.setBots(c.bots, c.skill, false); for (let k = 1; k <= 8; k++) { s.netId[k] = -100 - k; if (!s.isHost && s.net[k * 11] === 0) s.st[k] = ST.OFF; }
+    if (this.ui.phase === "fly") s.setBots(c.bots, c.skill, false); for (let k = 1; k <= 8; k++) { s.netId[k] = -100 - k; if (!s.isHost && s.net[k * 11] === 0) s.st[k] = ST.OFF; }
     this.dirty = 12; this.put({ set });
   }
   private peer(q: Peer): void {
     if (this.slots.has(q.id)) return;
-    for (let k = REMOTE0; k < MJ; k++) if (![...this.slots.values()].includes(k)) { const s = this.sim; this.slots.set(q.id, k); s.st[k] = ST.OFF; s.kind[k] = KIND.REMOTE; s.team[k] = k; s.netId[k] = q.id; s.names[k] = q.name; s.accent[k] = q.accent; s.kills[k] = s.deaths[k] = 0; break; }
-    this.put({ count: this.slots.size + 1 });
+    for (let k = REMOTE0; k < MJ; k++) if (![...this.slots.values()].includes(k)) { const s = this.sim; this.slots.set(q.id, k); s.st[k] = ST.OFF; s.kind[k] = KIND.REMOTE; s.team[k] = k; s.netId[k] = q.id; s.names[k] = q.name; s.equip(k, fromWire(q.kit, q.accent)); s.kills[k] = s.deaths[k] = 0; break; }
+    this.crew();
   }
-  private gone(id: number): void { const k = this.slots.get(id); if (k === undefined) return; this.feed(`${this.sim.names[k]} left`); this.sim.st[k] = ST.OFF; this.slots.delete(id); this.put({ count: this.slots.size + 1 }); }
+  private gone(id: number): void { const k = this.slots.get(id); if (k === undefined) return; this.feed(`${this.sim.names[k]} left`); this.sim.st[k] = ST.OFF; this.slots.delete(id); this.crew(); }
 
   private pack(i: number, a: Wire): void {
     const s = this.sim, o = i * 3, q = i * 4, r = (v: number, k: number) => Math.round(v * k) / k;
@@ -555,7 +615,7 @@ export class Engine {
   }
   /** 20 Hz own state; the host adds its bots at 12 Hz. */
   private beat(now: number): void {
-    const n = this.net!; if (now - this.sendT < 1000 / n.hz - 3) return; this.sendT = now;
+    if (this.ui.phase !== "fly") return; const n = this.net!; if (now - this.sendT < 1000 / n.hz - 3) return; this.sendT = now;
     const a: Wire = ["s"]; this.pack(0, a); n.send(a);
     if (this.sim.isHost && now - this.botT > 80) { this.botT = now; const b: Wire = ["b"]; for (let k = 1; k <= 8; k++) if (this.sim.st[k] !== ST.OFF) { b.push(k); this.pack(k, b); } if (b.length > 1) n.send(b); }
   }
@@ -577,12 +637,13 @@ export class Engine {
   private frame(from: number, a: Wire): void {
     const s = this.sim, k = this.slots.get(from); if (!s || k === undefined || !this.net) return;
     if (a[0] === "s") { this.state(k, a, 1); return; }
+    if (a[0] === "k") { const v = (i: number) => Number(a[i]); this.refit(from, cleanKit({ jet: v(1), livery: v(2), trim: v(3), canopy: v(4), burner: v(5), spec: v(6), tail: v(7) })); return; }
     if (a[0] === "b") { if (from === this.hostId && !s.isHost) for (let o = 1; o + 14 < a.length + 1; o += 15) { const b = Number(a[o]); if (b >= 1 && b <= 8) this.state(b, a, o + 1); } return; }
     if (a[0] !== "e") return;
     const n = (i: number) => Number(a[i]) || 0, bot = -n(2) - 100;
     switch (a[1]) {
-      case "msl": { s.msl[k] = 15; const t = n(3) ? this.slotOf(n(3), from) : -1; s.fireMissile(k, t, n(2)); break; }
-      case "bmsl": if (bot > 0 && bot < 9) { s.msl[bot] = 15; s.fireMissile(bot, n(3) ? this.slotOf(n(3), from) : -1); } break;
+      case "msl": { s.msl[k] |= 1; const t = n(3) ? this.slotOf(n(3), from) : -1; s.fireMissile(k, t, n(2)); break; }
+      case "bmsl": if (bot > 0 && bot < 9) { s.msl[bot] |= 1; s.fireMissile(bot, n(3) ? this.slotOf(n(3), from) : -1); } break;
       case "flr": s.flares[k] = 6; s.dropFlares(k); break;
       case "bflr": if (bot > 0 && bot < 9) { s.flares[bot] = 6; s.dropFlares(bot); } break;
       case "die": s.kill(k, n(2) ? this.slotOf(n(2), from) : -1, String(a[4])); break;

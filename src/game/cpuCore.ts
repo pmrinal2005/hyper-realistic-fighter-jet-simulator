@@ -67,9 +67,9 @@ export interface Bloom { x: number; y: number; w: number; h: number; d: Float32A
 /** Azimuth bins per turn and slope bins of the bloom grid. */
 export const BINX = 256, BINY = 160;
 /** One world pass, shared by `n` workers in interleaved blocks of columns; `i` says which are ours. */
-export interface PassJob { id: number; p: Float64Array; views: Float64Array; sky: SkyMeta | null; bloom: Bloom | null; i: number; n: number }
+export interface PassJob { id: number; p: Float64Array; views: Float64Array; sky: SkyMeta | null; bloom: Bloom | null; /** Highlights of the last pass, still raw: the worker turns them into `bloom`. */ glow?: { bins: Bloom; p: Float64Array; k: number } | null; i: number; n: number }
 /** Geometry of a polar buffer: everything the page needs to look things up in it. */
-export interface Layout { x: number; y: number; z: number; uS: number; vS: number; c0: number; nC: number; rB: number; stride: number; ds: number; fh: number; pole: number; az0: number }
+export interface Layout { /** Texels per row of a share: its columns and a little room. */ pitch: number; x: number; y: number; z: number; uS: number; vS: number; c0: number; nC: number; rB: number; stride: number; ds: number; fh: number; pole: number; az0: number }
 /** A worker's finished share. The buffer holds colour, inverse depth, distances and smoothness flags, back to back. */
 export interface Share { lay: Layout; blocks: Int32Array; cols: number; buf: ArrayBuffer; bins: Bloom; ms: number; tx: number }
 /** Columns per work block: a multiple of the 8 x 8 smoothness blocks. */
@@ -79,10 +79,10 @@ export class Strip {
   readonly n: Native;
   /** What is left of this worker's memory. */
   readonly room: Bump;
-  private a: Record<"c" | "dist" | "invD" | "dTex" | "camK" | "lev" | "skip" | "kInv" | "slope" | "cosr" | "secr" | "fog" | "cola" | "rowT" | "dep" | "flag" | "wi" | "wh" | "ww" | "wy" | "col" | "wf" | "ws" | "ct" | "cz" | "sk" | "erow" | "efr" | "re" | "sky" | "cela" | "clo" | "chi" | "skye" | "hze" | "lut" | "pol" | "idp" | "tdp" | "flt" | "cld" | "clz" | "lo" | "hi" | "bn" | "bc" | "blm", number>;
+  private a: Record<"c" | "dist" | "invD" | "dTex" | "camK" | "lev" | "skip" | "kInv" | "slope" | "cosr" | "secr" | "fog" | "cola" | "rowT" | "dep" | "flag" | "wi" | "wh" | "ww" | "wy" | "col" | "wf" | "ws" | "ct" | "cz" | "sk" | "erow" | "efr" | "re" | "sky" | "cela" | "clo" | "chi" | "skye" | "hze" | "lut" | "pol" | "idp" | "tdp" | "flt" | "cld" | "clz" | "lo" | "hi" | "bn" | "bc" | "blm" | "rows", number>;
   private K = 0; private grow = 0; private hMax = 3000; private lutOk = false; private worldOk = false; private sunOk = false; private lightOk = false;
   private next: Float32Array | null = null; private job: PassJob | null = null; private p = new Float64Array(P.SIZE);
-  private lay: Layout = { x: 0, y: 0, z: 0, uS: 1, vS: 1, c0: 0, nC: 0, rB: 0, stride: 0, ds: 0, fh: 0, pole: 0, az0: 0 };
+  private lay: Layout = { pitch: 0, x: 0, y: 0, z: 0, uS: 1, vS: 1, c0: 0, nC: 0, rB: 0, stride: 0, ds: 0, fh: 0, pole: 0, az0: 0 };
   private CS = 4; private RT = 0; private rE = 0; private rl0 = 0; private NR = 0; private nL = 0;
   private at = 0; private col = 0; private local = 0; private blocks: number[] = []; private bin = [0, 0, 0, 0];
   private su = new Float32Array(NS); private sv = new Float32Array(NS); private ns = 0; private si = new Uint16Array(NS);
@@ -96,7 +96,7 @@ export class Strip {
     const a = (this.a = {
       c: b.take(CTX), dist: f(KM), invD: f(KM), dTex: f(KM), camK: f(KM), lev: b.take(KM), skip: b.take(KM * 2), kInv: f(1024), slope: f(R), cosr: f(R), secr: f(R), fog: g(FB + 1), cola: g(8400), rowT: f(8400),
       dep: f(R), flag: b.take(R), wi: f(R), wh: f(R), ww: f(R), wy: f(R), col: g(R), wf: f(R), ws: f(R), ct: g(2400), cz: f(4800), sk: g(2400), erow: f(128), efr: f(128), re: f(32), sky: g(TX / 16 + 8000), cela: g(2200), clo: f(2200), chi: f(2200), skye: f(2400), hze: f(2400), lut: g(SA * SE),
-      pol: b.take(TX * 4), idp: b.take(TX / 4 + 80000), tdp: b.take(TX + 320000), flt: b.take(TX / 64 + 20000), cld: g(TX / 16 + 8000), clz: f(TX / 8 + 16000), lo: f(8400), hi: f(8400), bn: g(BINX * BINY), bc: f(BINX * BINY), blm: g(BINX * BINY),
+      pol: b.take(TX * 4), idp: b.take(TX / 4 + 80000), tdp: b.take(TX + 320000), flt: b.take(TX / 64 + 20000), cld: g(TX / 16 + 8000), clz: f(TX / 8 + 16000), lo: f(8400), hi: f(8400), bn: g(BINX * BINY), bc: f(BINX * BINY), blm: g(BINX * BINY), rows: b.take(TX * 4 + 9000 * 40),
     });
     constants(this.n, film); bind(this.n, a.c);
     const w = this.n.i32, S: [number, number][] = [[I.DIST, a.dist], [I.INVD, a.invD], [I.DTEX, a.dTex], [I.CAMK, a.camK], [I.LEV, a.lev], [I.SKIP, a.skip], [I.KINV, a.kInv], [I.SLOPE, a.slope], [I.COSR, a.cosr], [I.SECR, a.secr], [I.FOG, a.fog], [I.COLA, a.cola], [I.TMPC, a.rowT], [I.DEP, a.dep], [I.FLAG, a.flag], [I.WI, a.wi], [I.WH, a.wh], [I.WW, a.ww], [I.WY, a.wy], [I.COL, a.col], [I.WF, a.wf], [I.WS, a.ws], [I.CT, a.ct], [I.CZ, a.cz], [I.SK, a.sk], [I.EROW, a.erow], [I.EFR, a.efr], [I.RE, a.re], [I.SKY, a.sky], [I.CELA, a.cela], [I.CLO, a.clo], [I.CHI, a.chi], [I.SKYE, a.skye], [I.HZE, a.hze], [I.LUT, a.lut], [I.POL, a.pol], [I.IDP, a.idp], [I.TDP, a.tdp], [I.FLT, a.flt], [I.CLD, a.cld], [I.CLZ, a.clz], [I.ROWLO, a.lo], [I.ROWHI, a.hi], [I.BN, a.bn], [I.BC, a.bc], [I.RCL, MAP.sky[0].rcl]];
@@ -257,12 +257,12 @@ export class Strip {
 
   /** Packs the finished share for the page, into `buf` if it is big enough. */
   finish(buf: ArrayBuffer | null): Share {
-    const q = this.lay, a = this.a, { u8, f32 } = this.n, L = this.local, n0 = L * q.stride * 4, n1 = (L >> 2) * q.ds * 4, n2 = n1 * 4, n3 = (L >> 3) * q.fh, all = n0 + n1 + n2 + n3; this.job = null;
+    const q = this.lay, a = this.a, { u8, f32 } = this.n, L = this.local, pitch = L + 8, n0 = pitch * q.stride * 4, n1 = (L >> 2) * q.ds * 4, n2 = n1 * 4, n3 = (L >> 3) * q.fh, all = n0 + n1 + n2 + n3; this.job = null;
     if (!buf || buf.byteLength < all) buf = new ArrayBuffer(Math.ceil((all * 1.25) / 64) * 64);
-    const d = new Uint8Array(buf); d.set(u8.subarray(a.pol, a.pol + n0)); d.set(u8.subarray(a.idp, a.idp + n1), n0); d.set(u8.subarray(a.tdp, a.tdp + n2), n0 + n1); d.set(u8.subarray(a.flt, a.flt + n3), n0 + n1 + n2);
+    this.n.ex.turn(a.pol, q.stride, L, a.rows, pitch); const d = new Uint8Array(buf); d.set(u8.subarray(a.rows, a.rows + n0)); d.set(u8.subarray(a.idp, a.idp + n1), n0); d.set(u8.subarray(a.tdp, a.tdp + n2), n0 + n1); d.set(u8.subarray(a.flt, a.flt + n3), n0 + n1 + n2);
     const [x, y, w, h] = this.bin, b = new Float32Array(w * h * 5), bn = a.bn >> 2, bc = a.bc >> 2;
     for (let i = 0, k = 0; i < w; i++) { const c = ((((x + i) % BINX) + BINX) % BINX) * BINY + y; for (let r = 0; r < h; r++, k += 5) { const s = bn + (c + r) * 4; b[k] = f32[s]; b[k + 1] = f32[s + 1]; b[k + 2] = f32[s + 2]; b[k + 3] = f32[s + 3]; b[k + 4] = f32[bc + c + r]; } }
-    return { lay: { ...q }, blocks: Int32Array.from(this.blocks), cols: L, buf, bins: { x, y, w, h, d: b }, ms: this.spent, tx: this.texels };
+    return { lay: { ...q, pitch }, blocks: Int32Array.from(this.blocks), cols: L, buf, bins: { x, y, w, h, d: b }, ms: this.spent, tx: this.texels };
   }
 
   /** Sun or moon behind the finished column: disc, limb and a tight aureole, hidden by ridges and cloud. */

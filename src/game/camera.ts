@@ -1,7 +1,7 @@
 // Camera rigs: top-down, spring-damped chase, cockpit with head lag, a slow
 // title orbit and a wreck tracker. Any two blend over about a second.
 import { P } from "./env";
-import { clamp, ease, noise1, qnlerp, qrot, smooth, wrapD } from "./math";
+import { clamp, ease, noise1, qnlerp, qrot, smooth, wrapD, wrapPi } from "./math";
 import { ST, type Sim } from "./sim";
 
 export const VIEW = { TOP: 0, CHASE: 1, COCKPIT: 2, ORBIT: 3, WRECK: 4 } as const;
@@ -35,8 +35,13 @@ export class Camera {
   private rate = 1;
   readonly pos = new Float64Array(3);
   readonly q = new Float64Array([0, 0, 0, 1]);
-  /** Horizontal framing offset for the title, radians. */
-  side = 0;
+  /** Hangar camera: 0 orbit, 1 nose, 2 top, 3 exhaust. */
+  show = 0;
+  /** Where the aircraft should stand on the page: offset from the centre in focal lengths, and the distance that fits it there. */
+  /** Azimuth of the light: the orbit stays on the sunlit side. */
+  sun = 0;
+  private at = [0, 0, 26]; private want = [0, 0, 26]; private az = 2.4; private el = 0.15;
+  stage(x: number, y: number, d: number): void { this.want[0] = x; this.want[1] = y; this.want[2] = d; if (this.cut) for (let i = 0; i < 3; i++) this.at[i] = this.want[i]; }
   private cf = new Float64Array([0, 0, -1]);
   private cu = new Float64Array([0, 1, 0]);
   private dist = 26;
@@ -73,10 +78,10 @@ export class Camera {
       const p = 0.03 + this.headP;
       look(v[0] - v[3] * p + v[6] * this.headY, v[1] - v[4] * p + v[7] * this.headY, v[2] - v[5] * p + v[8] * this.headY, v[3], v[4], v[5], this.rq, b);
     } else if (rig === VIEW.ORBIT) {
-      const w = time * 0.055 + 2.5, d = 25, h = 3.2 + 2.6 * Math.sin(time * 0.041), s = Math.sin(w), c = Math.cos(w);
-      o[a] = s * d; o[a + 1] = h; o[a + 2] = c * d; o[a + 3] = 0.74;
-      const y = this.side;
-      look(-(s * Math.cos(y) + c * Math.sin(y)), -(h - 0.6) / d, -(c * Math.cos(y) - s * Math.sin(y)), 0, 1, 0, this.rq, b);
+      const [ax, ay, d] = this.at, ce = Math.cos(this.el), x = ce * Math.sin(this.az), y = Math.sin(this.el), z = ce * Math.cos(this.az), rx = z / ce, rz = -x / ce, ux = -rz * y, uy = rz * x - rx * z, uz = rx * y;
+      // looking past the aircraft puts it into the part of the page that is free; r = right, u = up of a camera aimed straight at it
+      o[a] = x * d; o[a + 1] = y * d; o[a + 2] = z * d; o[a + 3] = 0.74; const s = uy < 0 ? -1 : 1; void time;
+      look(-x - rx * ax - s * ux * ay, -y - s * uy * ay, -z - rz * ax - s * uz * ay, s * ux, s * uy, s * uz, this.rq, b);
     } else {
       const x = wrapD(this.wp[0] - sim.rpos[0]), y = this.wp[1] - sim.rpos[1], z = wrapD(this.wp[2] - sim.rpos[2]);
       o[a] = x; o[a + 1] = y; o[a + 2] = z; o[a + 3] = 0.78;
@@ -117,6 +122,10 @@ export class Camera {
     } else { const kd = 1 - ease(0.55, dt); for (let i = 0; i < 3; i++) { this.wv[i] *= kd; this.wp[i] += this.wv[i] * dt; } }
     this.wp[1] = Math.max(this.wp[1], sim.ground(this.wp[0], this.wp[2]) + 14);
 
+    if (this.view === VIEW.ORBIT) {
+      const h = Math.atan2(sim.vel[0], -sim.vel[2]), m = this.show, k = ease(2.6, dt); 
+      this.az += wrapPi((m === 0 ? Math.PI - this.sun + 1.2 * Math.sin(time * 0.1) : m === 1 ? Math.PI - h - 0.52 : m === 2 ? -h : 0.46 - h) - this.az) * (this.cut ? 1 : m === 0 ? ease(1.3, dt) : k); this.el += ((m === 0 ? 0.15 + 0.09 * Math.sin(time * 0.13) : m === 1 ? 0.1 : m === 2 ? 1.28 : 0.2) - this.el) * k; for (let i = 0; i < 3; i++) this.at[i] += (this.want[i] - this.at[i]) * ease(5, dt);
+    }
     this.pose(this.rig, 1, sim, time);
     const s = this.t * this.t * (3 - 2 * this.t), o = this.o;
     let foc = o[7];

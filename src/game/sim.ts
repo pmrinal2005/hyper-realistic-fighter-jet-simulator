@@ -4,7 +4,8 @@ import { BF, blend } from "./biomes";
 import { H_OFF, H_SCALE, N, TEXEL, WORLD } from "./config";
 import type { Env } from "./env";
 import { Fx, PT } from "./fx";
-import { PART, RAILS } from "./jetMesh";
+import { BOT_KITS, cleanKit, DEFAULT_KIT, fullRails, JETS, PF, REF, SWEEP_MAX, sweepAt, sweepK, tune, wingKit, type Kit } from "./hangar";
+import { PART, PIVOT_X, PIVOT_Z } from "./jetMesh";
 import { clamp, DEG, ease, finite, noise1, qeuler, qinv, qrot, qstep, smooth, wrapD, wrapPi } from "./math";
 import { botFly, botThink } from "./ai";
 
@@ -14,8 +15,7 @@ export const DT = 1 / HZ;
 export const ST = { OFF: 0, FLY: 1, DYING: 2, SKID: 3, DEAD: 4 } as const;
 export const KIND = { PLAYER: 0, BOT: 1, WING: 2, REMOTE: 3 } as const;
 
-const G = 9.80665, MASS = 19000, WT = MASS * G, S = 62, CLA = 3.6, SPAN = 13.5;
-export const AMAX = 0.43;
+const G = REF.G, S = REF.S, SPAN = 13.5, PZ = PF.SIZE;
 export const NB = 560, BS = 9; // bullets: x y z vx vy vz life owner live-damage
 export const NM = 28, MS = 20; // missiles
 export const NF = 72, FS = 8; // flares: x y z vx vy vz life owner
@@ -98,7 +98,13 @@ export class Sim {
   readonly kills = new Uint16Array(MJ);
   readonly deaths = new Uint16Array(MJ);
   readonly paused = new Uint8Array(MJ);
-  readonly accent = new Uint8Array(MJ);
+  /** What each slot flies, the performance block that follows from it, swing-wing position 0..1 and cannon temperature 0..1. */
+  readonly kits: Kit[] = Array.from({ length: MJ }, () => ({ ...DEFAULT_KIT }));
+  readonly pf = new Float32Array(MJ * PZ);
+  readonly sweep = new Float32Array(MJ);
+  readonly gunH = new Float32Array(MJ);
+  /** The cannon has overheated and is cooling down. */
+  readonly jam = new Uint8Array(MJ);
   readonly names: string[] = new Array(MJ).fill("");
   readonly netId = new Int32Array(MJ);
   readonly skill = new Float32Array(MJ);
@@ -150,6 +156,7 @@ export class Sim {
   online = false;
 
   constructor(readonly world: SimWorld, readonly env: Env, readonly fx: Fx, readonly hooks: Hooks) {
+    for (let i = 0; i < MJ; i++) this.equip(i, DEFAULT_KIT);
     for (let i = 0; i < MJ; i++) { this.q[i * 4 + 3] = 1; this.pq[i * 4 + 3] = 1; this.rq[i * 4 + 3] = 1; }
   }
 
@@ -181,6 +188,19 @@ export class Sim {
   windX(y: number): number { return this.env.w.wind * (0.4 + Math.min(1.5, y / 5000)) * Math.cos(0.6 + y * 0.00012); }
   windZ(y: number): number { return this.env.w.wind * (0.4 + Math.min(1.5, y / 5000)) * Math.sin(0.6 + y * 0.00012); }
 
+  /** Gives slot i an aircraft; stores are topped up to what it can carry. */
+  equip(i: number, k: Kit): void {
+    const kit = (this.kits[i] = cleanKit(k)); this.pf.set(tune(kit), i * PZ); this.rearm(i);
+    if (!this.pf[i * PZ + PF.SWEEP]) this.sweep[i] = 0;
+  }
+  private rearm(i: number): void { this.msl[i] = fullRails(this.pf, i * PZ); this.ammo[i] = this.pf[i * PZ + PF.AMMO]; this.flares[i] = this.pf[i * PZ + PF.FLR]; this.gunH[i] = 0; this.jam[i] = 0; }
+  /** Right wingtip in the body frame; a swing wing carries it back. */
+  tip(i: number, o: number[] | Float64Array, at = 0): void {
+    const t = JETS[this.kits[i].jet].tip, a = SWEEP_MAX * this.sweep[i]; o[at + 1] = t[1]; if (!a) { o[at] = t[0]; o[at + 2] = t[2]; return; }
+    const s = Math.sin(a), c = Math.cos(a), x = t[0] - PIVOT_X, z = t[2] - PIVOT_Z; o[at] = PIVOT_X + x * c - z * s; o[at + 2] = PIVOT_Z + x * s + z * c;
+  }
+  private wt = [0, 0, 0]; private sk = new Float32Array(5);
+
   // ── lifecycle ──────────────────────────────────────────────────────────────
   place(i: number, x: number, y: number, z: number, hdg: number, v = 235): void {
     const a = i * 3, b = i * 4;
@@ -188,7 +208,7 @@ export class Sim {
     qeuler(this.q, b, hdg, 0, 0);
     this.vel[a] = Math.sin(hdg) * v; this.vel[a + 1] = 0; this.vel[a + 2] = -Math.cos(hdg) * v;
     this.om[a] = this.om[a + 1] = this.om[a + 2] = 0;
-    this.st[i] = ST.FLY; this.hull[i] = 100; this.hide[i] = 0; this.msl[i] = 15; this.ammo[i] = 520; this.flares[i] = 6; this.spool[i] = 0.72; this.ab[i] = 0; this.lock[i] = 0; this.tgt[i] = -1;
+    this.st[i] = ST.FLY; this.hull[i] = 100; this.hide[i] = 0; this.rearm(i); this.spool[i] = 0.72; this.ab[i] = 0; this.lock[i] = 0; this.tgt[i] = -1;
     this.inv[i] = 2.5; this.dieT[i] = 0; this.rollT[i] = 0; this.hurtT[i] = 99; this.cN[i] = 1; this.cP[i] = 0; this.cT[i] = 0.72; this.brake[i] = 0; this.gunT[i] = 9;
     for (let k = 0; k < 3; k++) this.ppos[a + k] = this.rpos[a + k] = this.pos[a + k];
     for (let k = 0; k < 4; k++) this.pq[b + k] = this.rq[b + k] = this.q[b + k];
@@ -214,13 +234,13 @@ export class Sim {
     this.spawnAt(0, bx, bz, best, 480);
   }
   setBots(n: number, skill: number, wingman: boolean): void {
-    const names = ["FALCON-1", "CRIMSON-1", "DART-3", "VALKYRIE", "FALCON-2", "CRIMSON-2", "DART-5", "SABRE-9"], acc = [1, 0, 3, 7, 5, 4, 6, 9];
+    const names = ["FALCON-1", "CRIMSON-1", "DART-3", "VALKYRIE", "FALCON-2", "CRIMSON-2", "DART-5", "SABRE-9"];
     for (let k = 1; k <= 9; k++) {
       const on = k <= 8 ? k <= n : wingman, w = k === 9;
       this.skill[k] = clamp(skill * 0.4 + 0.12 + (k & 1 ? 0 : 0.16), 0, 1);
       if (!on) { if (this.st[k] !== ST.OFF && this.kind[k] !== KIND.REMOTE) this.st[k] = ST.OFF; continue; }
       if (this.st[k] !== ST.OFF) continue;
-      this.kind[k] = w ? KIND.WING : KIND.BOT; this.team[k] = w ? 0 : 1; this.names[k] = w ? "VIPER-2" : names[k - 1]; this.accent[k] = w ? 255 : acc[k - 1]; this.kills[k] = this.deaths[k] = 0;
+      this.kind[k] = w ? KIND.WING : KIND.BOT; this.team[k] = w ? 0 : 1; this.names[k] = w ? "VIPER-2" : names[k - 1]; this.equip(k, w ? wingKit(this.kits[0]) : BOT_KITS[k - 1]); this.kills[k] = this.deaths[k] = 0;
       this.respawnBot(k);
     }
   }
@@ -313,7 +333,7 @@ export class Sim {
       my = clamp((Math.max(safe, this.altHold) - this.pos[1]) * 0.0022 - gamma * 1.5, -0.4, 1);
     }
     if (!p.topDown) this.altHold = this.pos[1];
-    const cosb = Math.max(0.17, Math.cos(bank)), steep = smooth(0.95, 1.3, Math.abs(pitch));
+    const gm = this.pf[PF.GMAX], cosb = Math.max(0.17, Math.cos(bank)), steep = smooth(0.95, 1.3, Math.abs(pitch));
     // level-turn load factor, plus flight-path hold when the stick is centred
     let n = Math.min(6.2, Math.cos(pitch) / cosb) * (1 - steep) + steep * Math.cos(pitch);
     if (Math.abs(my) < 0.035) {
@@ -322,9 +342,9 @@ export class Sim {
       n += clamp((this.gammaHold - gamma) * (V / G) * 1.5, -1.6, 2.2) * (Math.abs(bank) < 1.5 ? 1 : 0.3);
     } else {
       this.gammaHold = NaN;
-      n += my > 0 ? my * (9 - Math.max(1, n)) : my * (2.4 + Math.min(1.2, n));
+      n += my > 0 ? my * (gm - Math.max(1, n)) : my * (2.4 + Math.min(1.2, n));
     }
-    const nMax = 9 * smooth(60, 130, V);
+    const nMax = gm * smooth(60, 130, V);
     // bank command, blending to pure roll rate near the vertical and holding inverted loops
     const want = mx * 1.44, over = smooth(0.3, 0.75, my) * smooth(1.5, 2.2, Math.abs(bank));
     let roll = clamp((want - bank) * 3.4, -4.1, 4.1) * (1 - steep) * (1 - over) + mx * 3 * Math.max(steep, over);
@@ -333,7 +353,7 @@ export class Sim {
       roll = this.rollDir[0] * 6.83 * 1.35 * Math.sin(Math.PI * clamp(t, 0.02, 0.98)) ** 0.7; n = 2.4;
     }
     this.terrainWarning(dt, V, bank);
-    if (this.gcasOn > 0) { roll = clamp(-bank * 5, -4.6, 4.6); n = Math.abs(bank) < 0.9 ? 9 : 2; this.cAB[0] = 1; this.cT[0] = 1; this.cB[0] = 0; }
+    if (this.gcasOn > 0) { roll = clamp(-bank * 5, -4.6, 4.6); n = Math.abs(bank) < 0.9 ? gm : 2; this.cAB[0] = 1; this.cT[0] = 1; this.cB[0] = 0; }
     this.cN[0] = clamp(n, -2.8, nMax); this.cP[0] = roll;
     void agl;
   }
@@ -364,7 +384,7 @@ export class Sim {
   // ── aerodynamics ───────────────────────────────────────────────────────────
   aero(i: number, dt: number): void {
     const a = i * 3, b = i * 4, p = this.pos, v = this.vel, om = this.om, t = this.t3, dying = this.st[i] === ST.DYING, w = this.env.w;
-    const y = p[a + 1];
+    const y = p[a + 1], f0 = i * PZ, pf = this.pf, sv = pf[f0 + PF.SWEEP] > 0, sw = sweepK(this.sweep[i], this.sk), mass = pf[f0 + PF.MASS], WT = mass * G, amax = pf[f0 + PF.AMAX], CLA = REF.CLA * pf[f0 + PF.CLA] * (sv ? sw[3] : 1), pk = pf[f0 + PF.PITCH], rk = pf[f0 + PF.ROLL] * (sv ? sw[4] : 1);
     this.air(y);
     const rho = this.rho, snd = this.snd;
     // turbulence: weather, convection inside cloud, ridge rotor close to steep ground
@@ -386,11 +406,11 @@ export class Sim {
 
     // attitude loops
     const auth = clamp(qb / 8500, 0.08, 1), cl0 = this.nz[i];
-    let aCmd = clamp((this.cN[i] * WT) / (qb * S * CLA), -0.16, AMAX), pCmd = this.cP[i] * (0.35 + 0.65 * auth);
+    let aCmd = clamp((this.cN[i] * WT) / (qb * S * CLA), -0.16, amax), pCmd = this.cP[i] * rk * (0.35 + 0.65 * auth);
     if (dying) { aCmd = 0.3; pCmd = 0; }
-    const qCmd = clamp((cl0 - u[1]) * G * iV + 4.6 * (aCmd - al), -0.7, 1.25);
-    om[a] += (qCmd - om[a]) * Math.min(1, 10 * auth * dt);
-    om[a + 2] += (-pCmd - om[a + 2]) * Math.min(1, 8.5 * auth * dt);
+    const qCmd = clamp((cl0 - u[1]) * G * iV + 4.6 * pk * (aCmd - al), -0.7 * pk, 1.25 * pk);
+    om[a] += (qCmd - om[a]) * Math.min(1, 10 * pk * auth * dt);
+    om[a + 2] += (-pCmd - om[a + 2]) * Math.min(1, 8.5 * rk * auth * dt);
     om[a + 1] += (r[1] * G * iV - 2.4 * be - om[a + 1]) * Math.min(1, 5 * auth * dt);
     if (dying) for (let k = 0; k < 3; k++) om[a + k] += this.spin[a + k] * dt;
     else if (amp > 1) { om[a + 2] += amp * 0.05 * noise1(tt * 3.1, 7 + i) * dt * 20; }
@@ -398,18 +418,18 @@ export class Sim {
 
     // forces
     const aa = Math.abs(al), sg = al < 0 ? -1 : 1;
-    let CL = aa < AMAX + 0.05 ? CLA * al : sg * CLA * (AMAX + 0.05) * Math.max(0.35, 1 - (aa - AMAX) * 1.7);
-    let ind = 0.185;
+    let CL = aa < amax + 0.05 ? CLA * al : sg * CLA * (amax + 0.05) * Math.max(0.35, 1 - (aa - amax) * 1.7);
+    let ind = REF.IND * pf[f0 + PF.IND] * (sv ? sw[2] : 1);
     if (this.agl[i] < SPAN) { const g = 1 - this.agl[i] / SPAN; CL *= 1 + 0.09 * g; ind *= 1 - 0.4 * g; }
     if (dying) CL *= 0.35;
-    const wave = M < 0.88 ? 0 : M < 1.06 ? 0.0235 * smooth(0.88, 1.06, M) : 0.0235 / (1 + (M - 1.06) * 1.5);
-    const CD = 0.0182 + ind * CL * CL + wave + this.brake[i] * 0.085 + (1 - this.hull[i] * 0.01) * 0.012 + Math.abs(be) * 0.25 + (dying ? 0.05 : 0);
-    const L = qb * S * CL, D = qb * S * CD, Y = -qb * S * 0.95 * be, dr = Math.pow(rho / 1.225, 0.72);
-    const T = dr * (148000 * this.spool[i] * (1 - 0.1 * M) * (1 - this.ab[i]) + 256000 * this.ab[i] * (1 + 0.2 * Math.min(2, M * M))) * (this.hull[i] < 30 ? 0.82 : 1);
+    const w0 = REF.WAVE * pf[f0 + PF.WAVE] * (sv ? sw[1] : 1), wave = M < 0.88 ? 0 : M < 1.06 ? w0 * smooth(0.88, 1.06, M) : w0 / (1 + (M - 1.06) * 1.5);
+    const CD = REF.CD0 * pf[f0 + PF.CD0] * (sv ? sw[0] : 1) + ind * CL * CL + wave + this.brake[i] * 0.085 + (1 - this.hull[i] * 0.01) * 0.012 + Math.abs(be) * 0.25 + (dying ? 0.05 : 0);
+    const L = qb * S * CL, D = qb * S * CD, Y = -qb * S * 0.95 * be, dr = Math.pow(rho / 1.225, pf[f0 + PF.LAPSE]);
+    const T = dr * (pf[f0 + PF.DRY] * this.spool[i] * (1 - 0.1 * M) * (1 - this.ab[i]) + pf[f0 + PF.AB] * this.ab[i] * (1 + 0.2 * Math.min(2, M * M))) * (this.hull[i] < 30 ? 0.82 : 1);
     const ux = ax * iV, uy = ay * iV, uz = az * iV, d = u[0] * ux + u[1] * uy + u[2] * uz;
     let lx = u[0] - d * ux, ly = u[1] - d * uy, lz = u[2] - d * uz; const ll = 1 / Math.sqrt(lx * lx + ly * ly + lz * lz + 1e-9); lx *= ll; ly *= ll; lz *= ll;
     const Fx1 = L * lx + T * f[0] - D * ux + Y * r[0], Fy = L * ly + T * f[1] - D * uy + Y * r[1], Fz = L * lz + T * f[2] - D * uz + Y * r[2];
-    v[a] += (Fx1 / MASS) * dt; v[a + 1] += (Fy / MASS - G) * dt; v[a + 2] += (Fz / MASS) * dt;
+    v[a] += (Fx1 / mass) * dt; v[a + 1] += (Fy / mass - G) * dt; v[a + 2] += (Fz / mass) * dt;
     p[a] += v[a] * dt; p[a + 1] += v[a + 1] * dt; p[a + 2] += v[a + 2] * dt;
     if (p[a + 1] > 16500) { p[a + 1] = 16500; if (v[a + 1] > 0) v[a + 1] = 0; }
     this.nz[i] = finite((Fx1 * u[0] + Fy * u[1] + Fz * u[2]) / WT, 1); this.aoa[i] = finite(al); this.beta[i] = finite(be);
@@ -439,6 +459,7 @@ export class Sim {
     this.air(this.pos[a + 1]);
     const m0 = this.mach[i], m1 = V / this.snd;
     this.tas[i] = V; this.mach[i] = m1; this.ias[i] = V * Math.sqrt(this.rho / 1.225); this.agl[i] = this.pos[a + 1] - this.ground(this.pos[a], this.pos[a + 2]);
+    if (this.pf[i * PZ + PF.SWEEP] > 0) this.sweep[i] += (sweepAt(m1) - this.sweep[i]) * ease(1.3, dt);
     if ((m0 < 1 && m1 >= 1) || (m0 > 1.001 && m1 <= 1 && false)) { this.hooks.sound("boom", this.pos[a], this.pos[a + 1], this.pos[a + 2]); if (i === 0) this.shake = Math.max(this.shake, 0.7); }
     const hum = this.env.humidity, n = Math.abs(this.nz[i]);
     const vt = clamp((smooth(3.2, 7.5, n) * (0.35 + hum) + smooth(0.2, 0.4, this.aoa[i]) * 0.5) * smooth(8500, 5500, this.pos[a + 1]) * smooth(70, 130, V), 0, 1);
@@ -455,12 +476,12 @@ export class Sim {
     const a = i * 3, p = this.pos, v = this.vel, fx = this.fx, t = this.t3, near = this.near(i);
     if ((this.tick & 1) === 0) {
       const s = this.vap[i] + (this.rollT[i] > 0 ? 0.55 : 0);
-      for (let k = 0; k < 2; k++) { qrot(this.q, i * 4, k ? 6.7 : -6.7, 0, 4.4, t); fx.trail(i * 2 + k, p[a] + t[0], p[a + 1] + t[1], p[a + 2] + t[2], Math.min(1, s)); }
+      const w = this.wt; this.tip(i, w); for (let k = 0; k < 2; k++) { qrot(this.q, i * 4, k ? w[0] : -w[0], w[1], w[2], t); fx.trail(i * 2 + k, p[a] + t[0], p[a + 1] + t[1], p[a + 2] + t[2], Math.min(1, s)); }
     }
     if (near > 6500) return;
     const hull = this.hull[i];
     if (hull < 42 && this.st[i] !== ST.SKID) {
-      qrot(this.q, i * 4, 0.8, 0.1, 7.6, t);
+      const nz = JETS[this.kits[i].jet].noz; qrot(this.q, i * 4, nz[0], 0.1, nz[2] - 0.6, t);
       if (this.st[i] === ST.DYING || (this.tick & 3) === 0) fx.burn(p[a] + t[0], p[a + 1] + t[1], p[a + 2] + t[2], v[a], v[a + 1], v[a + 2], this.st[i] === ST.DYING ? 1 : hull < 22 ? 0.5 : 0.1, this.st[i] === ST.DYING ? 1.5 : 1);
     }
     // downwash: spray over water, dust or snow over land
@@ -524,7 +545,8 @@ export class Sim {
     this.spin[a] = 1.4 + Math.random() * 1.6; this.spin[a + 1] = (Math.random() - 0.5) * 2.4; this.spin[a + 2] = s * (5 + Math.random() * 5);
     this.hide[i] |= s > 0 ? (1 << PART.WING_R) | (1 << PART.FLAP_R) : (1 << PART.WING_L) | (1 << PART.FLAP_L);
     this.chunk(i, s > 0 ? PART.WING_R : PART.WING_L, 0.35, 26, true);
-    if (Math.random() < 0.6) { const F = s > 0 ? PART.FIN_R : PART.FIN_L; this.hide[i] |= (1 << F) | (1 << (s > 0 ? PART.RUD_R : PART.RUD_L)); this.chunk(i, F, 0.3, 20, false); }
+    // a V-tail sheds a ruddervator, a single fin goes whole
+    if (Math.random() < 0.6) { const j = this.kits[i].jet, F = j === 3 ? (s > 0 ? PART.STAB_R : PART.STAB_L) : j === 4 || s > 0 ? PART.FIN_R : PART.FIN_L; this.hide[i] |= (1 << F) | (j === 3 ? 0 : 1 << (F === PART.FIN_R ? PART.RUD_R : PART.RUD_L)); this.chunk(i, F, 0.3, 20, false); }
     this.fx.explosion(this.pos[a], this.pos[a + 1], this.pos[a + 2], this.vel[a], this.vel[a + 1], this.vel[a + 2], 0.42);
     this.hooks.sound("break", this.pos[a], this.pos[a + 1], this.pos[a + 2]);
     if (this.autoEject || i > 0) this.eject(i);
@@ -688,7 +710,7 @@ export class Sim {
     if (i === 0 && this.orbit && this.calm > 3) return; // paused and out of combat
     if (i === 0 || by === 0) this.calm = 0;
     if (this.kind[i] === KIND.REMOTE || (!this.isHost && i > 0)) { if (by === 0 || this.isHost) this.hooks.net(["hit", this.netId[i], Math.round(amt), why, by === 0 ? 0 : this.netId[by]]); this.hurtT[i] = 0; return; }
-    this.hull[i] -= amt; this.hurtT[i] = 0;
+    this.hull[i] -= amt / this.pf[i * PZ + PF.HULL]; this.hurtT[i] = 0;
     if (i === 0) { this.hitT = 0; this.hitDir = Math.atan2(wrapD(x - this.pos[0]), -wrapD(z - this.pos[2])); this.shake = Math.max(this.shake, Math.min(1, amt / 22)); this.hooks.sound("hit", 0, 0, 0); }
     if (this.hull[i] <= 0) this.kill(i, by, why);
   }
@@ -699,11 +721,15 @@ export class Sim {
     this.gunT[i] += dt; this.mslT[i] += dt; this.flrT[i] += dt;
     if (this.st[i] !== ST.FLY) return;
     // auto re-arm
-    if (this.msl[i] !== 15 && this.mslT[i] > 8) { for (let k = 0; k < 4; k++) if (!((this.msl[i] >> k) & 1)) { this.msl[i] |= 1 << k; break; } this.mslT[i] = 0; if (i === 0) this.hooks.sound("arm", 0, 0, 0); }
-    if (this.flares[i] < 6 && this.flrT[i] > 7) { this.flares[i]++; this.flrT[i] = 0; }
-    if (this.gunT[i] > 3 && this.ammo[i] < 520) this.ammo[i] = Math.min(520, this.ammo[i] + 2);
+    const f0 = i * PZ, pf = this.pf, all = fullRails(pf, f0);
+    if (this.msl[i] !== all && this.mslT[i] > 8) { for (let k = 0; k < 8; k++) if ((all >> k) & 1) if (!((this.msl[i] >> k) & 1)) { this.msl[i] |= 1 << k; break; } this.mslT[i] = 0; if (i === 0) this.hooks.sound("arm", 0, 0, 0); }
+    if (this.flares[i] < pf[f0 + PF.FLR] && this.flrT[i] > pf[f0 + PF.FLRT]) { this.flares[i]++; this.flrT[i] = 0; }
+    if (this.gunT[i] > 3 && this.ammo[i] < pf[f0 + PF.AMMO]) this.ammo[i] = Math.min(pf[f0 + PF.AMMO], this.ammo[i] + 2);
+    // the barrels heat up under fire; run them too long and they need a moment
+    const shoot = this.firing[i] === 1 && this.ammo[i] > 0 && !this.jam[i]; this.gunH[i] = clamp(this.gunH[i] + (shoot ? 1 / pf[f0 + PF.HEAT] : -0.3 * pf[f0 + PF.COOL]) * dt, 0, 1);
+    if (this.gunH[i] >= 1 && !this.jam[i]) { this.jam[i] = 1; if (i === 0) this.hooks.flash("GUN HOT"); } else if (this.jam[i] && this.gunH[i] < 0.42) this.jam[i] = 0;
     if ((this.tick + i) % 6 === 0) this.seek(i, dt * 6);
-    if (this.firing[i] && this.ammo[i] > 0) {
+    if (shoot) {
       this.basis(i);
       const f = this.f, u = this.u, r = this.r, v = this.vel;
       this.ammo[i]--; this.gunT[i] = 0;
@@ -749,7 +775,7 @@ export class Sim {
   heat(j: number, dx: number, dy: number, dz: number): number {
     qrot(this.q, j * 4, 0, 0, -1, this.t3, 6);
     const l = 1 / Math.max(1, Math.sqrt(dx * dx + dy * dy + dz * dz)), c = (this.t3[6] * dx + this.t3[7] * dy + this.t3[8] * dz) * l;
-    return (0.28 + 0.72 * smooth(-0.5, 0.75, c)) * (0.6 + this.spool[j] * 0.4 + this.ab[j] * 1.1);
+    return (0.28 + 0.72 * smooth(-0.5, 0.75, c)) * (0.6 + this.spool[j] * 0.4 + this.ab[j] * 1.1) * this.pf[j * PZ + PF.IR];
   }
 
   private seek(i: number, dt: number): void {
@@ -769,20 +795,20 @@ export class Sim {
     const b = best * 3, dx = wrapD(p[b] - p[a]), dy = p[b + 1] - p[a + 1], dz = wrapD(p[b + 2] - p[a + 2]), d = Math.sqrt(dx * dx + dy * dy + dz * dz), c = (dx * fx + dy * fy + dz * fz) / d;
     const w = this.env.w, wx = 1 - 0.3 * Math.max(w.storm, w.rain) - 0.35 * this.cloudAt(p[a] + dx * 0.5, p[a + 1] + dy * 0.5, p[a + 2] + dz * 0.5);
     this.los[i] = this.clear(p[a], p[a + 1], p[a + 2], dx, dy, dz) ? 1 : 0;
-    const reach = 6200 * Math.sqrt(bh) * wx;
-    if (this.los[i] && c > 0.93 && d < reach && d > 260) this.lock[i] = Math.min(1, this.lock[i] + dt * (0.24 + 0.62 * bh) * (i === 0 ? 1.15 : 0.42 + this.skill[i] * 0.4));
+    const reach = 6200 * Math.sqrt(bh) * wx, sig = this.pf[best * PZ + PF.SIG], raw = bh / this.pf[best * PZ + PF.IR];
+    if (this.los[i] && c > 0.93 && d < reach && d > 260) this.lock[i] = Math.min(1, this.lock[i] + dt * (0.24 + 0.62 * raw) * sig * (i === 0 ? 1.15 : 0.42 + this.skill[i] * 0.4));
     else this.lock[i] = Math.max(0, this.lock[i] - dt * (this.los[i] ? 0.8 : 2.5));
   }
 
   fireMissile(i: number, tgt = this.lock[i] >= 1 ? this.tgt[i] : -1, id = 0): boolean {
     if (this.st[i] !== ST.FLY || !this.msl[i]) return false;
     let k = -1;
-    for (let q = 0; q < 4; q++) if ((this.msl[i] >> q) & 1) { k = q; break; }
+    for (let q = 0; q < 8; q++) if ((this.msl[i] >> q) & 1) { k = q; break; }
     let m = -1;
     for (let q = 0; q < NM; q++) if (this.mis[q * MS + MF.LIVE] === 0) { m = q; break; }
     if (m < 0) return false;
     this.msl[i] &= ~(1 << k); this.mslT[i] = Math.min(this.mslT[i], 0);
-    const o = m * MS, a = i * 3, r = RAILS[k], M = this.mis, t = this.t3;
+    const o = m * MS, a = i * 3, r = JETS[this.kits[i].jet].rails[k], M = this.mis, t = this.t3;
     qrot(this.q, i * 4, r[0], r[1], r[2], t); this.basis(i);
     for (let q = 0; q < 3; q++) { M[o + q] = M[o + MF.P + q] = this.pos[a + q] + t[q]; M[o + 3 + q] = this.vel[a + q] + this.f[q] * 22 - this.u[q] * 5; }
     for (let q = 0; q < 4; q++) M[o + MF.Q + q] = this.q[i * 4 + q];

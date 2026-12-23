@@ -62,7 +62,7 @@ export class MiniMap {
       c.lineWidth = (hot ? 2.6 : 1.8) * u; c.beginPath(); c.moveTo(x, y); c.lineTo(x - M[o + 3] * l * 7 * u, y - M[o + 5] * l * 7 * u); c.stroke();
     }
     // own ship
-    c.save(); c.translate(h, h); c.rotate(hdg); c.fillStyle = "#fff"; c.strokeStyle = "rgba(0,12,18,.8)"; c.lineWidth = 1.2 * u; c.beginPath(); c.moveTo(0, -8 * u); c.lineTo(6 * u, 6.5 * u); c.lineTo(0, 3 * u); c.lineTo(-6 * u, 6.5 * u); c.closePath(); c.fill(); c.stroke(); c.restore();
+    c.save(); c.translate(h, h); c.rotate(hdg); c.fillStyle = tintOf(sim, 0); c.strokeStyle = "rgba(245,252,255,.95)"; c.lineWidth = 1.2 * u; c.beginPath(); c.moveTo(0, -8 * u); c.lineTo(6 * u, 6.5 * u); c.lineTo(0, 3 * u); c.lineTo(-6 * u, 6.5 * u); c.closePath(); c.fill(); c.stroke(); c.restore();
     c.font = `700 ${Math.round(11 * u)}px ${MONO}`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillStyle = "#eaf6ff"; c.fillText("N", h, 9 * u);
     c.font = `${Math.round(9 * u)}px ${MONO}`; c.textAlign = "right"; c.fillStyle = "rgba(225,242,250,.8)"; c.fillText(this.zoom ? "SECTOR" : "4 KM", s - 6 * u, s - 8 * u);
   }

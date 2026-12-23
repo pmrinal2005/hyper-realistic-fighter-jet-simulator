@@ -1,7 +1,8 @@
 // Cockpit instrument panel. Bezels, faces and ticks are painted once per resize
 // into their own canvas; each frame only moves needles, drums and the radar.
 import { canvas, ctx2d, type Cv } from "./art";
-import { ACCENTS, WORLD } from "./config";
+import { WORLD } from "./config";
+import { PF } from "./hangar";
 import { FT, KT, MONO, tintOf } from "./hud";
 import { clamp, DEG, wrapD } from "./math";
 import { MF, MJ, MS, NM, ST, type Sim } from "./sim";
@@ -38,10 +39,12 @@ export class Panel {
     g.putImageData(im, 0, 0); this.topo = c;
   }
 
+  /** Name plate on the coaming: callsign with tail number, and the squadron colour. */
+  badge = { text: "", hex: "#22d3ee" };
   /** Bumped whenever the painted part has changed. */
   stamp = 0;
   layout(VW: number, VH: number, vh: number, dpr: number, night: number): void {
-    const key = `${VW}x${VH}x${dpr}`;
+    const key = `${VW}x${VH}x${dpr}${this.badge.text}${this.badge.hex}`;
     if (key === this.key && Math.abs(night - this.night) < 0.2) return;
     this.key = key; this.night = night; this.VW = VW; this.VH = VH; this.dpr = dpr; this.top = vh;
     const ph = VH - vh, r = (this.r = Math.min(ph * 0.192, VW * 0.055 + 10 * dpr)), s = Math.min(ph * 0.7, VW * 0.34), cx = VW / 2, step = r * 2.36, y1 = vh + ph * 0.345, y2 = vh + ph * 0.785;
@@ -74,6 +77,8 @@ export class Panel {
     c.restore();
     c.strokeStyle = "rgba(190,205,215,.2)"; c.lineWidth = dpr; c.beginPath(); c.moveTo(0, top + hood * 0.5); c.quadraticCurveTo(VW * 0.2, top - hood * 0.55, VW / 2, top - hood * 0.7); c.quadraticCurveTo(VW * 0.8, top - hood * 0.55, VW, top + hood * 0.5); c.stroke();
 
+    // engraved plate
+    if (this.badge.text) { const w = 118 * dpr, h = 15 * dpr, x = VW / 2 - w / 2, y = top - hood * 0.42; g = c.createLinearGradient(0, y, 0, y + h); g.addColorStop(0, "#3a4146"); g.addColorStop(1, "#1b1f22"); c.fillStyle = g; this.round(c, x, y, w, h, 2.5 * dpr); c.fill(); c.strokeStyle = "rgba(210,225,232,.28)"; c.lineWidth = dpr * 0.8; c.stroke(); c.fillStyle = this.badge.hex; c.fillRect(x + 4 * dpr, y + 3 * dpr, 3 * dpr, h - 6 * dpr); c.font = `700 ${Math.round(9 * dpr)}px ${MONO}`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillStyle = "#dfe8ec"; c.fillText(this.badge.text, x + w / 2 + 3 * dpr, y + h * 0.54); }
     const lit = night > 0.25, tick = lit ? "#ffbe78" : "#e9e6db", dim = lit ? "rgba(255,170,95,.62)" : "rgba(205,208,205,.62)";
     c.textAlign = "center"; c.textBaseline = "middle";
     for (const q of this.d.values()) {
@@ -203,7 +208,7 @@ export class Panel {
     const r = this.r, h = clamp(sim.hull[0] / 100, 0, 1), col = h > 0.6 ? "#7dffb0" : h > 0.3 ? "#ffc552" : "#ff5b4a"; c.lineWidth = r * 0.1;
     c.strokeStyle = "rgba(130,140,145,.25)"; c.beginPath(); c.arc(q.x, q.y, r * 0.72, A0 - Math.PI / 2, A1 - Math.PI / 2); c.stroke(); c.strokeStyle = col; if (h > 0.01) { c.beginPath(); c.arc(q.x, q.y, r * 0.72, A0 - Math.PI / 2, A0 - Math.PI / 2 + (A1 - A0) * h); c.stroke(); }
     c.font = `700 ${Math.round(r * 0.2)}px ${MONO}`; c.fillStyle = col; c.fillText(`HULL ${Math.round(h * 100)}`, q.x, q.y - r * 0.3); c.font = `${Math.round(r * 0.19)}px ${MONO}`; c.fillStyle = "#cfe8d8"; c.fillText(`GUN ${sim.ammo[0]}`, q.x, q.y - r * 0.05); c.fillText(`FLR ${sim.flares[0]}`, q.x, q.y + r * 0.19);
-    for (let i = 0; i < 4; i++) { c.fillStyle = (sim.msl[0] >> i) & 1 ? "#ffb02e" : "rgba(130,140,145,.28)"; c.fillRect(q.x + (i - 1.5) * r * 0.17 - r * 0.045, q.y + r * 0.36, r * 0.09, r * 0.24); }
+    for (let i = 0, n = sim.pf[PF.RAILS]; i < n; i++) { c.fillStyle = (sim.msl[0] >> i) & 1 ? "#ffb02e" : "rgba(130,140,145,.28)"; c.fillRect(q.x + (i - (n - 1) / 2) * r * 0.15 - r * 0.045, q.y + r * 0.36, r * 0.09, r * 0.24); }
   }
   private annunciators(c: CanvasRenderingContext2D, sim: Sim, time: number): void {
     const { top, VH, dpr } = this, w = this.lamps[5], h = 15 * dpr, y = top + (VH - top) * 0.075, on = (time * 5) % 1 < 0.6;
@@ -227,6 +232,5 @@ export class Panel {
     for (let j = 1; j < MJ; j++) { if (sim.st[j] !== ST.FLY || sim.near(j) > 12500) continue; const [x, y] = at(wrapD(p[j * 3] - p[0]), wrapD(p[j * 3 + 2] - p[2])); if (y > cy + 2 || x < 3 || x > s - 3) continue; const w = 4.2 * d; c.strokeStyle = tintOf(sim, j); c.lineWidth = 1.6 * d; c.beginPath(); c.moveTo(x, y - w); c.lineTo(x + w, y); c.lineTo(x, y + w); c.lineTo(x - w, y); c.closePath(); c.stroke(); if (j === sim.tgt[0]) { c.beginPath(); c.arc(x, y, w * 2, 0, 7); c.stroke(); } }
     if ((time * 7) % 1 < 0.6) for (let i = 0, o = 0; i < NM; i++, o += MS) { const M = sim.mis; if (!M[o + MF.LIVE]) continue; const [x, y] = at(wrapD(M[o] - p[0]), wrapD(M[o + 2] - p[2])); c.fillStyle = M[o + MF.TGT] === 0 ? "#ff5148" : "#fff2d6"; c.beginPath(); c.arc(x, y, 2 * d, 0, 7); c.fill(); }
     c.font = `${Math.round(9 * d)}px ${MONO}`; c.textBaseline = "top"; c.textAlign = "left"; c.fillStyle = "#7dffb0"; c.fillText("GMAP 12", 5 * d, 5 * d); c.textAlign = "right"; c.fillText(`${sim.kills[0]} KILLS`, s - 5 * d, 5 * d);
-    void ACCENTS;
   }
 }

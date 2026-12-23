@@ -1,5 +1,6 @@
 // Bot pilots. Decisions run at 10 Hz (staggered), steering at 60 Hz, through the
 // same flight model and limits as the player.
+import { PF } from "./hangar";
 import { clamp, qinv, smooth, wrapD } from "./math";
 import { KIND, MF, MJ, MS, NM, ST, type Sim } from "./sim";
 
@@ -61,7 +62,7 @@ export function botThink(s: Sim, i: number, dt: number): void {
     return;
   }
   // slow and low on energy: unload and accelerate away
-  if (s.ias[i] < 135 && s.agl[i] > 350) { a[o] = MODE.EXTEND; a[o + A.T] = isAce(i) ? 2.2 : 4; return; }
+  if (s.ias[i] < (s.pf[i * PF.SIZE + PF.AMAX] > 0.5 ? 118 : 135) && s.agl[i] > 350) { a[o] = MODE.EXTEND; a[o + A.T] = isAce(i) ? 2.2 : 4; return; }
   if (!isAce(i) && !wing && d < 260) { a[o] = MODE.EXTEND; a[o + A.T] = 4.5; return; }
   // missile shot
   if (s.lock[i] >= 1 && s.tgt[i] >= 0 && d > 900 && d < 5200 && a[o + A.CD] <= 0) {
@@ -138,7 +139,7 @@ export function botFly(s: Sim, i: number, dt: number): void {
   let roll = clamp(phi * 3.6, -4, 4) * w - clamp(bank, -1, 1) * (1 - w) * 1.4;
   let n = s.u[1] + off * (V / 9.81) * 2.1 * Math.max(-0.2, Math.cos(phi));
   if (s.rollT[i] > 0) { roll = s.rollDir[i] * 8; n = 2.2; }
-  s.cP[i] = roll; s.cN[i] = clamp(n, -1.8, g * smooth(70, 135, s.ias[i]) + 0.8);
+  s.cP[i] = roll; s.cN[i] = clamp(n, -1.8, Math.min(g, s.pf[i * PF.SIZE + PF.GMAX] - 0.4) * smooth(70, 135, s.ias[i]) + 0.8);
   s.cT[i] = ab ? 1 : thr; s.cAB[i] = ab ? 1 : 0; s.cB[i] = brk ? 1 : 0; s.firing[i] = fire ? 1 : 0;
   void dt;
 }

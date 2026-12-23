@@ -1,0 +1,7 @@
+base         720p fps 59.1 p95 23.6 p99 32.3 max 38 late% 3.9 main 8.24ms pass 85 jet 5.5 lvl 0,0 scale 1.00,1.00 errs 0
+none         720p fps 60.0 p95 20.3 p99 25.7 max 32 late% 1.6 main 6.09ms pass 85 jet 6.2 lvl 0,0 scale 1.00,1.00 errs 0
+thrift       720p fps 59.6 p95 21.7 p99 27.3 max 45 late% 2.2 main 6.54ms pass 87 jet 6.8 lvl 0,0 scale 1.00,1.00 errs 0
+both         720p fps 60.0 p95 20.0 p99 23.6 max 32 late% 0.7 main 6.19ms pass 111 jet 6.6 lvl 0,0 scale 1.00,1.00 errs 0
+base         1080p fps 56.4 p95 25.6 p99 33.2 max 59 late% 6.0 main 8.11ms pass 132 jet 10.9 lvl 2,2 scale 0.63,0.64 errs 0
+none         1080p fps 56.8 p95 25.0 p99 30.7 max 75 late% 5.1 main 6.98ms pass 136 jet 12.7 lvl 2,2 scale 0.54,0.52 errs 0
+both         1080p fps 57.9 p95 22.7 p99 29.5 max 43 late% 3.2 main 6.71ms pass 169 jet 13.3 lvl 2,2 scale 0.48,0.54 errs 0
