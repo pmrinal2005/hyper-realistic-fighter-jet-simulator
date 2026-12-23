@@ -3,7 +3,7 @@
 // paths show the same world. Passes: terrain and sea (HDR), half-res volumetric
 // cloud, composite with sun, moon and stars, then bloom, shafts, ACES and FXAA.
 import { SA, SE } from "./atmosphere";
-import { CF, CH, cloudProfile, CN, halfVolume, LN, mipsU16 } from "./bake";
+import { CF, CH, cloudProfile, CN, halfVolume, LN, mipsU16, rangeGrid } from "./bake";
 import { H_OFF, H_SCALE, N } from "./config";
 import { P, type SkyPack } from "./env";
 
@@ -36,31 +36,47 @@ float shade(vec3 p){float hc=p.y<U[${P.CB}]?(U[${P.CB}]-p.y)/max(.11,LD.y):0.;re
 `;
 
 const LAND = `${HEAD}
-uniform sampler2D uH,uA,uS,uE,uD,uW;uniform float uHm;out vec4 o;
+uniform sampler2D uH,uA,uS,uE,uD,uW,uM;uniform float uHm;out vec4 o;
 float H(vec2 p,float l){return textureLod(uH,(p/TX+.5)/${N}.,l).r;}
 float lodAt(float t){return clamp(log2(max(1.,t/U[${P.FOC}]*2.2/TX*2.))+0.,0.,6.);}
+float G(vec3 ro,vec3 rd,float k,float t){vec3 p=ro+rd*t;float d=t*k;return p.y+d*d*CURV-max(0.,H(p.xz,lodAt(t)));}
+// Walks a quadtree of highest points: a block is crossed in one step only when the ray provably clears everything in
+// it, and inside the last block every grid line is tested. No spire can be stepped over, at any distance.
 float march(vec3 ro,vec3 rd,float far,int n){
- float t=2.,pt=0.,k=length(rd.xz);if(ro.y>uHm){if(rd.y>-2e-4)return -1.;t=max(t,(ro.y-uHm)/-rd.y);pt=t;}
- bool hit=false;
- for(int i=0;i<n;i++){vec3 p=ro+rd*t;float d=t*k,y=p.y+d*d*CURV,g=y-max(0.,H(p.xz,lodAt(t)));if(g<0.){hit=true;break;}if(rd.y>0.&&p.y>uHm)return -1.;pt=t;t+=max(g*.44,1.1+t*.0040);if(t>far)break;}
- if(!hit)return -1.;
- for(int i=0;i<7;i++){float m=.5*(pt+t);vec3 p=ro+rd*m;float d=m*k;if(p.y+d*d*CURV<max(0.,H(p.xz,lodAt(m))))t=m;else pt=m;}
- return t;}
+ float t=2.,k=length(rd.xz);if(ro.y>uHm){if(rd.y>-2e-4)return -1.;t=max(t,(ro.y-uHm)/-rd.y);}
+ vec2 o=ro.xz/TX,v=rd.xz/TX;v=mix(v,vec2(1e-7),lessThan(abs(v),vec2(1e-7)));vec2 iv=1./v,st=step(0.,v),bi=(st*2.-1.)*.004;int l=3;
+ for(int i=0;i<n;i++){
+  if(t>far)return -1.;vec2 p=o+v*t;float s=float(4<<l);vec2 c=floor(p/s),e=((c+st)*s-p)*iv;float te=t+max(0.,min(e.x,e.y))+.01+t*3e-6,y0=ro.y+rd.y*t,d=t*k;
+  if(rd.y>0.&&y0>uHm)return -1.;
+  if(min(y0,ro.y+rd.y*te)+d*d*CURV>texelFetch(uM,ivec2(c)&((512>>l)-1),l).r){t=te;l=min(l+1,5);continue;}
+  if(l>0){l--;continue;}
+  float a=t;if(G(ro,rd,k,a)<0.)return a;
+  for(int j=0;j<9;j++){vec2 q=o+v*a,r=(floor(q+bi)+st-q)*iv;float b=min(te,a+max(min(r.x,r.y),.2+a*.0012));
+   if(G(ro,rd,k,b)<0.){for(int m=0;m<6;m++){float h=.5*(a+b);if(G(ro,rd,k,h)<0.)b=h;else a=h;}return b;}
+   a=b;if(a>=te)break;}
+  t=te;l=1;}
+ return -1.;}
 vec3 glow(vec3 p){vec3 c=vec3(0.);int n=int(U[${P.NL}]);for(int i=0;i<n;i++){int k=${P.LI}+i*7;vec3 d=p-V3(k);float e=1./(1.+dot(d,d)*U[k+6]);c+=V3(k+3)*e*e;}return c;}
 vec3 bed(vec2 q,float l,out float mt){vec4 a=textureLod(uA,(q/TX+.5)/${N}.,l);mt=a.a*255.;return a.rgb*a.rgb;}
 vec3 landc(vec3 p,float d,vec3 rd){
  vec2 tu=p.xz/TX;float l=clamp(log2(max(1.,d/U[${P.FOC}]*1.6/TX/max(.25,abs(rd.y)*1.6))),0.,6.),mt;vec3 al=bed(p.xz,l,mt);float s=textureLod(uS,(tu+.5)/${N}.,l).r*1.7,dl=1.;
- float e=24.,gx=H(p.xz+vec2(e,0.),l)-H(p.xz-vec2(e,0.),l),gz=H(p.xz+vec2(0.,e),l)-H(p.xz-vec2(0.,e),l);vec2 sk=abs(gx)>abs(gz)?vec2(gx>0.?.146:-.146,0.):vec2(0.,gz>0.?.146:-.146);
- vec2 q=tu+sk*p.y;int ch=mt<58.?2:mt<165.?0:1,c2=mt<58.?2:0;
+ float e=24.,gx=H(p.xz+vec2(e,0.),l)-H(p.xz-vec2(e,0.),l),gz=H(p.xz+vec2(0.,e),l)-H(p.xz-vec2(0.,e),l);vec2 ag=abs(vec2(gx,gz));float g2=dot(ag,ag)/2304.,cl=clamp((g2-.55)*.62,0.,1.),sd=clamp((ag.x-ag.y)/(ag.x+ag.y+1e-3)*1.5+.5,0.,1.);
+ vec2 q=tu,qx=vec2(tu.y,p.y*.0374),qz=vec2(tu.x+36.,p.y*.0374);bool rk=cl>.5;int ch=mt<58.&&!rk?2:mt<165.||rk?0:1,c2=mt<58.&&!rk?2:0;
  float px=d/U[${P.FOC}];
- #define DT(m,c) (textureLod(uD,q*m/512.,log2(max(1.,px*m*512./(512.*TX))))[c]*255.-128.)
- dl+=DT(5.,c2)*max(0.,1.-d*1.1e-4)*.0117+DT(20.,ch)*max(0.,1.-d*2.6e-4)*.0121+DT(1.25,c2)*smoothstep(3000.,7000.,d)*max(0.,1.-d*4e-5)*.0102+DT(74.,ch)*max(0.,1.-d*1.6e-3)*.0099;
- dl=max(.1,dl);float w=U[${P.WE}],wk=1.-.3*w;float mv=DT(.625,c2)*max(0.,1.-d*1.1e-4)*.0078;vec3 L=LC*wk*shade(p),c=al*vec3(1.+mv*.15,1.+mv*.045,1.-mv*.13)*(L*s*dl+(AM*wk+glow(p)+L*vec3(1.12,.94,.72)*max(0.,1.-s)*.14)*(.18+.82*dl));
+ // relief in the plane of the surface: from above on flat land, from the side on walls, blended in between
+ #define DL(w,m,c) (textureLod(uD,w*m/512.,log2(max(1.,px*m*512./(512.*TX))))[c]*255.-128.)
+ #define DT(m,c) (cl<=0.?DL(q,m,c):mix(cl<1.?DL(q,m,c):0.,mix(DL(qz,m,c),DL(qx,m,c),sd),cl))
+ float wob=0.;
+ if(cl>0.&&d<16000.){wob=DT(1.25,0);float f=cl*min(1.,(16000.-d)*2e-4),bed=DL(vec2((tu.x+tu.y)*.0625,p.y*.0187+wob*.001),5.,1),gr=(sqrt(al.g)-max(sqrt(al.r),sqrt(al.b)))*255.;
+  dl+=f*bed*.0022;float fis=d<6000.?1.-min(abs(sd>.5?DL(vec2(tu.y,p.y*.0047),5.,0):DL(vec2(tu.x,p.y*.0047),5.,0))*.075,1.):0.;dl*=1.-f*(fis*fis*.5*min(1.,(6000.-d)*5e-4)+(1.-min(abs(bed+6.)*.06,1.))*.24);
+  if(gr>3.){float ms=clamp(.08+wob*.03+bed*.022,0.,1.),a1=sqrt(al.g);vec3 r=vec3(a1*1.13+.055,a1*1.04+.035,a1*.94+.016);al=mix(al,r*r,(1.-ms)*f*min(1.,gr*.05));}}
+ dl+=DT(5.,c2)*max(0.,1.-d*1.1e-4)*(.0117+.004*cl)+DT(20.,ch)*max(0.,1.-d*2.6e-4)*(.0121+.0085*cl)+DT(1.25,c2)*smoothstep(3000.,7000.,d)*max(0.,1.-d*4e-5)*.0102+DT(74.,ch)*max(0.,1.-d*(rk?8e-4:1.6e-3))*.0099;
+ if(dl<.5)dl=.5/(1.+(.5-dl)*1.8);float w=U[${P.WE}],wk=1.-.3*w;float mv=DT(.625,c2)*max(0.,1.-d*1.1e-4)*.0078;vec3 L=LC*wk*shade(p),c=al*vec3(1.+mv*.15,1.+mv*.045,1.-mv*.13)*(L*s*dl+(AM*wk+glow(p)+L*vec3(1.12,.94,.72)*max(0.,1.-s)*.14)*(.18+.82*dl));
  if(U[${P.EM}]>0.){float m=textureLod(uE,(tu+.5)/${N}.,l).r,ni=U[${P.NI}];if(m>0.)c+=mt>80.?vec3(m,m*m*.42,m*m*m*.1)*(.5+ni)*3.2:m*(ni>.03?ni*2.8:0.)*vec3(1.,.62,.27);}
  return c;}
 vec3 airsky(vec3 r){vec3 c=sky(r);float cv=U[${P.CV}];if(r.y>.004&&CAM.y<U[${P.CT}]){float t0=max(0.,(U[${P.CB}]-CAM.y)/r.y),t1=(U[${P.CT}]-CAM.y)/r.y,T=1.,S=0.;if(t0<30000.){float dt=min((t1-t0)/7.,900.);for(int i=0;i<7;i++){vec3 q=CAM+r*(t0+dt*(float(i)+.5));float d=min(1.,dens(q,true));if(d>0.){float a=T*(1.-exp(-d*U[${P.CD}]*dt*.7));S+=a*lit(q);T-=a;}}float f=1.-t0/30000.;vec3 cl=V3(${P.CC})*S*.85+AM*.62*(1.-T);c=mix(c,c*T+cl,f);}}return c;}
 void main(){
- vec3 ro=CAM,rd=ray(gl_FragCoord.xy);float far=U[${P.FAR}],t=march(ro,rd,far,210);
+ vec3 ro=CAM,rd=ray(gl_FragCoord.xy);float far=U[${P.FAR}],t=march(ro,rd,far,170);
  if(t<0.){o=vec4(sky(rd),60000.);return;}
  vec3 p=ro+rd*t;float d=t*length(rd.xz),h=H(p.xz,lodAt(t));vec3 c;
  if(h>=0.){
@@ -186,6 +202,10 @@ export class GpuWorld {
     port.onmessage = (e) => {
       const m = e.data as { k: string; height: Uint16Array; albedo: Int32Array; emis: Uint8Array; cloud: Uint8Array; waves: Int32Array; cir: Uint8Array; wisp: Int8Array; map: Uint8Array; det: Uint8Array[]; L: Uint8Array }, gl = this.gl;
       if (m.k === "world") {
+        // quadtree of highest points for the terrain march
+        this.tex.uM ??= gl.createTexture()!; gl.bindTexture(gl.TEXTURE_2D, this.tex.uM); const rg = rangeGrid(m.height); let hi = new Float32Array(512 * 512); for (let i = 0; i < hi.length; i++) hi[i] = rg[i * 2] * H_SCALE - H_OFF + 0.05;
+        for (let l = 0, n = 512; l < 6; l++, n >>= 1) { gl.texImage2D(gl.TEXTURE_2D, l, gl.R32F, n, n, 0, gl.RED, gl.FLOAT, hi); const h = n >> 1, o = new Float32Array(h * h); for (let y = 0; y < h; y++) for (let x = 0; x < h; x++) { const k = y * 2 * n + x * 2; o[y * h + x] = Math.max(hi[k], hi[k + 1], hi[k + n], hi[k + n + 1]); } hi = o; }
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 5); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         this.tex.uH ??= gl.createTexture()!; gl.bindTexture(gl.TEXTURE_2D, this.tex.uH);
         const mips = mipsU16(m.height); let top = 0;
         mips.forEach((a, l) => { const f = new Float32Array(a.length); for (let i = 0; i < a.length; i++) { f[i] = a[i] * H_SCALE - H_OFF; if (l === 0 && f[i] > top) top = f[i]; } gl.texImage2D(gl.TEXTURE_2D, l, gl.R32F, N >> l, N >> l, 0, gl.RED, gl.FLOAT, f); });
@@ -218,19 +238,20 @@ export class GpuWorld {
     set?.(gl, at); gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  draw(p: Float64Array, VW: number, vh: number, time: number): void {
-    const gl = this.gl, W = p[P.W], H = p[P.H], cw = Math.ceil(W / 2), ch = Math.ceil(H / 2), cv = gl.canvas as HTMLCanvasElement; if (!this.tex.uSky || this.have.size < 3 || gl.isContextLost()) return;
+  /** `k`: share of the display's resolution to shade at; the page stretches the result. */
+  draw(p: Float64Array, VW: number, vh: number, time: number, k = 1): void {
+    const gl = this.gl, W = Math.max(64, Math.round(p[P.W] * k)), H = Math.max(64, Math.round(p[P.H] * k)), cw = Math.ceil(W / 2), ch = Math.ceil(H / 2), cv = gl.canvas as HTMLCanvasElement; if (!this.tex.uSky || this.have.size < 3 || gl.isContextLost()) return;
     if (this.w !== W || this.h !== H) {
       this.w = W; this.h = H; cv.width = W; cv.height = H;
       this.target("scene", W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, false); this.target("cl", cw, ch, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, true); this.target("hdr", W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, false); this.target("ldr", W, H, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, false);
       gl.bindTexture(gl.TEXTURE_2D, this.tex.scene); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.bindTexture(gl.TEXTURE_2D, this.tex.hdr); gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     }
-    this.u.set(p);
+    this.u.set(p); this.u[P.W] = W; this.u[P.H] = H; this.u[P.FOC] = (p[P.FOC] * W) / p[P.W];
     cloudProfile(p[P.CV], p[P.ST], this.thr, this.amb); for (let i = 0; i < CH; i++) { this.tp[i * 4] = this.thr[i]; this.tp[i * 4 + 1] = this.amb[i]; }
     this.t2("uT", CH, 1, gl.RGBA16F, gl.RGBA, gl.FLOAT, this.tp, false, false);
     const base = { uSky: "uSky", uT: "uT", uN: "uN", uV: "uV", uV1: "uV1", uL: "uL" };
-    this.pass("land", "scene", W, H, { ...base, uH: "uH", uA: "uA", uS: "uS", uE: "uE", uD: "uD", uW: "uW" }, (g, at) => g.uniform1f(at("uHm"), this.hm));
+    this.pass("land", "scene", W, H, { ...base, uH: "uH", uM: "uM", uA: "uA", uS: "uS", uE: "uE", uD: "uD", uW: "uW" }, (g, at) => g.uniform1f(at("uHm"), this.hm));
     this.pass("cloud", "cl", cw, ch, { ...base, uC: "uC" }, (g, at) => g.uniform1f(at("uK"), W / cw));
     this.pass("comp", "hdr", W, H, { ...base, uScene: "scene", uCl: "cl", uCd: "cl2" });
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex.hdr); gl.generateMipmap(gl.TEXTURE_2D);

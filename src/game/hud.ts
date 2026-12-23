@@ -16,7 +16,7 @@ const G = "#8dffba", AMB = "#ffc552", RED = "#ff4a4a";
 export const tintOf = (sim: Sim, j: number): string => (j > 0 && sim.team[j] === 0 ? FRIEND : TRIMS[sim.kits[j].trim].hex);
 
 export interface HudIn {
-  c: CanvasRenderingContext2D; sim: Sim; proj: Proj; VW: number; VH: number; dpr: number; view: number; time: number;
+  c: CanvasRenderingContext2D; sim: Sim; proj: Proj; VW: number; VH: number; dpr: number; view: number; time: number; /** Device pixels at each side that belong to touch buttons. */ side: number;
   /** Steering cursor in device pixels, or null on touch. */
   cur: { x: number; y: number } | null;
   note: string; noteT: number;
@@ -93,7 +93,7 @@ export class Hud {
   }
 
   private readouts(h: HudIn): void {
-    const { sim, VW, VH } = h, c = this.c, u = this.u, cx = VW / 2, cy = VH / 2, dx = Math.min(VW * 0.36, 300 * u), v = sim.vel, hdg = ((Math.atan2(v[0], -v[2]) / DEG) + 360) % 360;
+    const { sim, VW, VH } = h, c = this.c, u = this.u, cx = VW / 2, cy = VH / 2, dx = Math.min(VW * 0.36, 300 * u, VW / 2 - h.side), v = sim.vel, hdg = ((Math.atan2(v[0], -v[2]) / DEG) + 360) % 360;
     // heading tape
     const ty = 44 * u + h.top, pp = 4.1 * u; c.textAlign = "center"; this.font(11); c.globalAlpha = 0.95;
     c.beginPath();

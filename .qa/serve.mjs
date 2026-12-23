@@ -1,0 +1,4 @@
+// Static server with the same headers vercel.json will send (COOP/COEP optional)
+import http from "node:http"; import fs from "node:fs"; import path from "node:path";
+const [,, dir, port, iso] = process.argv;
+http.createServer((q, r) => { let p = path.join(dir, decodeURIComponent(q.url.split("?")[0])); if (!fs.existsSync(p) || fs.statSync(p).isDirectory()) p = path.join(dir, "index.html"); const h = { "content-type": p.endsWith(".html") ? "text/html" : p.endsWith(".js") ? "text/javascript" : p.endsWith(".css") ? "text/css" : p.endsWith(".wasm") ? "application/wasm" : p.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream", "cache-control": "no-store" }; if (iso === "iso") { h["cross-origin-opener-policy"] = "same-origin"; h["cross-origin-embedder-policy"] = "require-corp"; h["cross-origin-resource-policy"] = "cross-origin"; } r.writeHead(200, h); fs.createReadStream(p).pipe(r); }).listen(+port, () => console.log("serving", dir, port, iso ?? ""));

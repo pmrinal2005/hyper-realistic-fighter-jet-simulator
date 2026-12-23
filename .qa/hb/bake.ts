@@ -1,0 +1,11 @@
+import { writeFileSync } from "node:fs"; import { serialize } from "node:v8";
+const R="/tmp/repo/src/game/";
+import * as w from "/tmp/repo/src/game/worldgen"; import * as b from "/tmp/repo/src/game/bake"; import * as n from "/tmp/repo/src/game/native"; import { Atmosphere } from "/tmp/repo/src/game/atmosphere"; import { solveSky, Env } from "/tmp/repo/src/game/env"; import { N } from "/tmp/repo/src/game/config";
+const seed=20260,S=w.setup(seed),t=performance.now(); const m=w.macroRows(S,0,w.MACRO); const C=w.carve(S,m.h,m.hard); const f=w.fineRows(S,m.h,C,m.river,0,N);
+const cloud=b.makeCloudField(seed,0,b.CF),det=b.makeDetail(),waves=b.makeWaves(),cir=b.makeCirrus(),wisp=b.makeWisps(); const W=w.finish(S,f as any);
+const env=new Env(); env.setWeather(0,true); env.tod=8.4; env.todAuto=false; env.tick(0,8.4,0,seed); const d=env.sun.dir; const half=b.mipsU16(W.height,undefined,2)[1];
+const parts=[...n.worldParts(W,cloud,waves,cir,wisp),...n.reliefParts(b.lightDetail(det,d[0],d[1],d[2]))]; const sun=n.sunMips(b.bakeSun(W.height,half,W.ao,d[0],d[1],d[2]));
+const thr=new Float32Array(b.CH),amb=new Float32Array(b.CH); b.cloudProfile(env.w.cover,env.w.storm,thr,amb); const L=b.bakeCloudLight(b.halfVolume(cloud,b.CF),thr,d[0],d[1],d[2],env.w.base,env.w.top,0.0125*env.w.dens); parts.push(...n.lightParts(L.L,L.occ));
+const pack=solveSky(new Atmosphere(),8.4,900,env.mie());
+const cp=(a:any)=>({at:a.at,a:new Uint8Array(a.a.buffer,a.a.byteOffset,a.a.byteLength).slice()});
+writeFileSync("/tmp/qa/hb/world.bin",serialize({parts:parts.map(cp),sun,height:W.height,climate:W.climate,spawn:W.spawn,hMax:W.hMax,pack})); console.log("baked",(performance.now()-t)|0,"ms");

@@ -236,6 +236,9 @@ html, body { height: 100%; margin: 0; background: #05090d; overflow: hidden; }
 .p-root .touch button { height: 60px; padding: 0; font-size: 11.5px; font-weight: 700; background-color: rgba(7, 13, 19, 0.5); border-radius: 30px; touch-action: none; }
 .p-root .touch .hot { border-color: rgba(245, 158, 11, 0.8); color: #ffd38a; } .p-root .touch button:active { background-color: rgba(245, 158, 11, 0.42); }
 
+/* in the cockpit they stand above the instruments, not on them */
+.touch.cock { bottom: calc(36% + 8px); grid-template-columns: 64px 64px; gap: 8px; } .p-root .touch.cock button { height: 46px; font-size: 10.5px; }
+
 /* ── sizes ─────────────────────────────────────────────────────────────────── */
 @media (min-width: 1600px) and (min-height: 900px) { .menu { grid-template-columns: 88px minmax(0, 560px) minmax(0, 1fr); gap: 14px; padding: 18px 20px 20px; } .bar h1 { font-size: 27px; } .panel { padding: 17px; gap: 15px; } .shop { min-height: 150px; } .p-root .jets button { height: 82px; } .p-root .liveries button, .p-root .burners button { height: 74px; } .pause-l .biome-grid { max-height: 372px; } }
 @media (max-height: 800px) and (min-width: 721px) { .panel .biome-grid { grid-auto-rows: 42px; } }
@@ -245,9 +248,9 @@ html, body { height: 100%; margin: 0; background: #05090d; overflow: hidden; }
   .strip { top: 12px; bottom: auto; left: 12px; right: auto; align-items: flex-start; }
   .count { max-width: calc(100vw - 232px); justify-content: flex-start; font-size: 11px; gap: 2px 10px; padding: 6px 9px; }
 }
-@media (pointer: coarse) and (min-width: 721px) { .badge { display: none; } }
+@media (pointer: coarse) and (min-width: 541px) { .badge { display: none; } }
 /* phone held upright: the jet on top, controls in a sheet below it */
-@media (max-width: 720px) {
+@media (max-width: 720px) and (min-height: 501px), (max-width: 540px) {
   .menu { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(118px, 24vh) minmax(0, 1fr) auto; gap: 8px; padding: 10px; }
   .bar { gap: 8px; } .bar h1 { font-size: 16px; } .pills { display: none; } .p-root .bar-r .seg button { padding: 0 8px; font-size: 11px; }
   .rail { grid-row: 2; flex-direction: row; } .p-root .rail button { flex: 1; flex-direction: row; height: 42px; } .p-root .rail button[aria-selected="true"] { box-shadow: inset 0 -3px 0 var(--cyan); }
@@ -264,11 +267,13 @@ html, body { height: 100%; margin: 0; background: #05090d; overflow: hidden; }
   .load h1 { font-size: 38px; } .strip { left: 12px; right: 12px; bottom: 214px; top: auto; } .count { max-width: none; } .p-map { width: 132px; height: 132px; } .guns { bottom: 160px; }
   .pause { padding: 10px; } .pause-in { grid-template-columns: minmax(0, 1fr); padding: 14px 12px; } .pause-l .biome-grid { max-height: 170px; } .pause header span { display: none; }
 }
-@media (pointer: coarse) and (max-width: 720px) { .strip { top: 54px; bottom: auto; } .feed { top: 128px; } }
+@media (pointer: coarse) and (max-width: 720px) and (min-height: 501px), (pointer: coarse) and (max-width: 540px) { .strip { top: 54px; bottom: auto; } .feed { top: 128px; } }
 /* phone on its side */
-@media (max-height: 500px) and (min-width: 721px) {
+@media (max-height: 500px) and (min-width: 541px) {
   .menu { grid-template-columns: 54px minmax(0, 54%) minmax(0, 1fr); gap: 7px; padding: 8px 10px; } .bar h1 { font-size: 16px; } .p-root .rail button { height: auto; flex: 1; } .rail span, .pills { display: none; }
   .plaque { padding: 4px 10px; } .plaque b { font-size: 12px; } .plaque small { display: none; } .dock { padding: 5px 7px; } .p-root .sum { min-height: 34px; } .p-root .dock .launch { min-height: 38px; } .p-root .icon, .p-root .bar .seg button { min-height: 32px; }
   .panel .biomes { flex: none; } .panel .biome-grid { overflow: visible; } .pause-l .biome-grid { max-height: 210px; } .p-root .cells button { font-size: 9px; letter-spacing: -0.05em; } .p-root .pause-r .seg button { padding: 0 5px; font-size: 10.5px; } .pause-l .biome-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .chips { flex-wrap: wrap; } .panel .biome b { font-size: 10px; } .cards b { white-space: normal; font-size: 11.5px; line-height: 1.2; }
 }
+@media (max-height: 500px) and (max-width: 720px) { .p-root .jets button { flex-direction: column; justify-content: center; height: 84px; gap: 2px; padding: 0 2px; text-align: center; letter-spacing: -0.02em; } .jets em { display: none; } }
+@media (pointer: coarse) { .p-root .cells button { padding: 0 1px; font-size: 9px; letter-spacing: -0.06em; } }
 @media (prefers-reduced-motion: reduce) { .p-root * { transition: none !important; } }

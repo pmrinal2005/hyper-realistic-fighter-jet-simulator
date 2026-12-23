@@ -1,0 +1,2 @@
+cd ~/sandbox; export PATH=/tmp/bin:$PATH; cp src/game/native.gen.ts /tmp/keep.gen.ts
+for a in 1 2 3; do sed "s/\"-c\"\]/\"-c\",\"-DABL=$a\"]/" native/build.mjs > native/b2.mjs; sed -i "s/ABL=$a\"\]/ABL=$((a-1))\"]/" native/b2.mjs; node native/b2.mjs >/dev/null; echo "ABL<$a"; (cd /tmp/qa/h; ./run.sh prof); done; rm native/b2.mjs; cp /tmp/keep.gen.ts src/game/native.gen.ts; echo full; cd /tmp/qa/h; ./run.sh prof

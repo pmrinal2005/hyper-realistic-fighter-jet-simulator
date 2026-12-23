@@ -42,11 +42,11 @@ function Strip({ ui }: { ui: Ui }) {
   );
 }
 
-function Touch({ eng }: { eng: Engine }) {
+function Touch({ eng, cock }: { eng: Engine; cock: boolean }) {
   const hold = (k: "boost" | "gun") => ({ onPointerDown: (e: React.PointerEvent) => { e.preventDefault(); eng.hold(k, true); }, onPointerUp: () => eng.hold(k, false), onPointerCancel: () => eng.hold(k, false), onPointerLeave: () => eng.hold(k, false) });
   const tap = (f: () => void) => ({ onPointerDown: (e: React.PointerEvent) => { e.preventDefault(); f(); } });
   return (
-    <div className="touch">
+    <div className={cock ? "touch cock" : "touch"}>
       <button type="button" {...tap(() => eng.cycleView())}>CAM</button><button type="button" {...tap(() => eng.action("flare"))}>FLARE</button>
       <button type="button" {...tap(() => eng.action("roll"))}>ROLL</button><button type="button" className="hot" {...tap(() => eng.action("missile"))}>MISSILE</button>
       <button type="button" {...hold("boost")}>BOOST</button><button type="button" className="hot" {...hold("gun")}>GUN</button>
@@ -67,12 +67,12 @@ function Shell({ eng }: { eng: Engine }) {
       {fly && (
         <>
           {!ui.paused && <div className="badge"><i /><b>{ui.set.name || "VIPER-1"}</b><u>{tail2(k.tail)}</u><span>{JETS[k.jet].code}</span></div>}
-          <div className="top">
+          {!ui.paused && <div className="top">
             {ui.room ? <button type="button" className="roomy" onClick={() => void eng.copyLink()} title="Copy the room link">{ui.room} · {ui.count}</button> : null}
             {ui.link ? <span className="roomy">{ui.link}</span> : null}
             <button type="button" className="icon" onClick={() => eng.toggleSound()} aria-pressed={ui.sound} aria-label={ui.sound ? "Mute" : "Turn sound on"}><Icon n={ui.sound ? "on" : "off"} /></button>
             <button type="button" onClick={() => eng.pause()}>Pause</button>
-          </div>
+          </div>}
           <div className="feed" aria-live="polite">{ui.feed.map((f) => <p key={f.id} style={{ color: f.color }}>{f.text}</p>)}</div>
           {!ui.paused && ui.view !== 2 && <Strip ui={ui} />}
           {!ui.paused && !ui.touch && (
@@ -81,7 +81,7 @@ function Shell({ eng }: { eng: Engine }) {
               <button type="button" onClick={() => eng.action("flare")}>Flare</button>
             </div>
           )}
-          {!ui.paused && ui.touch && <Touch eng={eng} />}
+          {!ui.paused && ui.touch && <Touch eng={eng} cock={ui.view === 2} />}
           {ui.roster && (
             <table className="roster">
               <caption>{ui.room ? `Room ${ui.room}` : "Solo patrol"}</caption>

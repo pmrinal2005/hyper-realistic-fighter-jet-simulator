@@ -1,13 +1,13 @@
 // Loads the compiled renderer core and lays out its linear memory. When the page
 // is cross-origin isolated all workers share one memory, so there is one physical
 // copy of the world; otherwise each worker fills its own with the same layout.
-import { CF, CH, CN, DN, halfVolume, LEVELS, LN, maxGrid, mips4x8, mipsU16, mipsU8, tileI32, tileU16, tileU8 } from "./bake";
+import { CF, CH, CN, DN, halfVolume, LEVELS, LN, maxGrid, rangeGrid, mips4x8, mipsU16, mipsU8, tileI32, tileU16, tileU8 } from "./bake";
 import { N } from "./config";
 import { SCALAR, SIMD } from "./native.gen";
 export { F, I, JS } from "./native.gen";
 
 type Fn = (ctx: number, ...a: number[]) => void;
-export interface Exports { columns: Fn; cells: Fn; sharp: Fn; flatmap: Fn; grid: Fn; dilate: Fn; warp: Fn; grow: Fn; lay: Fn; blit: Fn; spread: Fn; frost: Fn; turn: Fn; place: Fn; seam: Fn; skyblocks: Fn; skydilate: Fn; mirror: Fn; jetxf: Fn; jetfill: Fn; jetlight: Fn; jetshade: Fn; __stack_pointer: WebAssembly.Global }
+export interface Exports { columns: Fn; cells: Fn; sharp: Fn; flatmap: Fn; grid: Fn; dilate: Fn; warp: Fn; grow: Fn; lay: Fn; blit: Fn; spread: Fn; frost: Fn; turn: Fn; place: Fn; seam: Fn; rims: Fn; split: Fn; relief2: Fn; skyblocks: Fn; skydilate: Fn; mirror: Fn; jetxf: Fn; jetfill: Fn; jetlight: Fn; jetshade: Fn; __stack_pointer: WebAssembly.Global }
 export interface Native {
   mem: WebAssembly.Memory; ex: Exports; simd: boolean;
   f32: Float32Array; f64: Float64Array; i32: Int32Array; u16: Uint16Array; u8: Uint8Array;
@@ -34,7 +34,7 @@ export class Bump {
 export const MAP = (() => {
   const b = new Bump(65536), lv = (size: number, n = N, c = LEVELS) => Array.from({ length: c }, (_, l) => b.take((n >> l) * (n >> l) * size));
   const m = {
-    hm: lv(2), al: lv(4), em: lv(1), mt: lv(1), det: [b.take(349536), b.take(349536), b.take(349536)], waves: b.take(65536 * 4), wisp: b.take(65536), cir: b.take(65536), maxC: b.take(128 * 128 * 4),
+    hm: lv(2), al: lv(4), em: lv(1), mt: lv(1), det: [b.take(349536), b.take(349536), b.take(349536)], waves: b.take(65536 * 4), wisp: b.take(65536), cir: b.take(65536), maxC: b.take(128 * 128 * 4), mxf: b.take(512 * 512 * 4 + 128 * 128 * 2),
     lgt: [b.take(LN * LN * CH), b.take((LN * LN * CH) / 4)], vol: [b.take(CF * CF * CH), b.take(CN * CN * CH), b.take((CN * CN * CH) / 4)], occ: b.take(LN * LN),
     tone: b.take(8192), wtab: b.take(256 * 32), w1: b.take(65536 * 16), w2: b.take(65536 * 16),
     sky: Array.from({ length: SKY_BUFS }, () => ({ g: b.take(SKY_CELLS * 16), z: b.take(SKY_CELLS * 4), rcl: b.take(MIRROR * RN * 16) })), end: 0,
@@ -85,7 +85,7 @@ export function worldParts(w: { height: Uint16Array; albedo: Int32Array; emis: U
   mipsU16(w.height).forEach((a, l) => p.push({ at: MAP.hm[l], a: tileU16(a) }));
   mips4x8(w.albedo).forEach((a, l) => { const m = new Uint8Array(a.length); for (let i = 0; i < m.length; i++) m[i] = a[i] >>> 24; p.push({ at: MAP.mt[l], a: tileU8(m) }, { at: MAP.al[l], a: tileI32(a) }); });
   mipsU8(w.emis).forEach((a, l) => p.push({ at: MAP.em[l], a: tileU8(a) }));
-  p.push({ at: MAP.w1, a: w.water.subarray(0, 262144) }, { at: MAP.w2, a: w.water.subarray(262144) }, { at: MAP.maxC, a: maxGrid(w.height) }, { at: MAP.waves, a: waves }, { at: MAP.cir, a: cir }, { at: MAP.wisp, a: wisp }, { at: MAP.vol[0], a: cloud }, { at: MAP.vol[1], a: v1 }, { at: MAP.vol[2], a: halfVolume(v1, CN) });
+  p.push({ at: MAP.w1, a: w.water.subarray(0, 262144) }, { at: MAP.w2, a: w.water.subarray(262144) }, { at: MAP.maxC, a: maxGrid(w.height) }, { at: MAP.mxf, a: rangeGrid(w.height) }, { at: MAP.waves, a: waves }, { at: MAP.cir, a: cir }, { at: MAP.wisp, a: wisp }, { at: MAP.vol[0], a: cloud }, { at: MAP.vol[1], a: v1 }, { at: MAP.vol[2], a: halfVolume(v1, CN) });
   return p;
 }
 /** Sunlight mips in the texel order of the albedo tiles. */

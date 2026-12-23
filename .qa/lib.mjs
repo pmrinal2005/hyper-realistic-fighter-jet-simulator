@@ -1,0 +1,4 @@
+import { chromium } from "playwright";
+export const launch=()=>chromium.launch({args:[...(process.env.FREE?["--disable-frame-rate-limit","--disable-gpu-vsync"]:[]),"--disable-gpu","--mute-audio","--hide-scrollbars","--autoplay-policy=no-user-gesture-required"]});
+export async function open(b,url,w=1280,h=720,o={}){const c=await b.newContext({viewport:{width:w,height:h},deviceScaleFactor:o.dpr??1,isMobile:!!o.mobile,hasTouch:!!o.mobile});const p=await c.newPage();p.errs=[];p.on("pageerror",e=>p.errs.push("PAGE "+(e.stack||e)));p.on("console",m=>{if(m.type()==="error"&&!/fonts\.g|ERR_|Failed to load res/.test(m.text()))p.errs.push("CON "+m.text())});await p.goto(url,{waitUntil:"domcontentloaded"});if(o.wait!==false)await p.waitForFunction(()=>window.patrol&&window.patrol.ui.phase!=="load",null,{timeout:180000,polling:200});return p}
+export const sleep=ms=>new Promise(r=>setTimeout(r,ms));

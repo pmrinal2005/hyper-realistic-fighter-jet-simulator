@@ -2,6 +2,8 @@
 // source; the generated file is committed, so building and deploying the site
 // never requires a compiler.
 //   apt-get install clang lld && node native/build.mjs
+// Without root, `pip install ziglang` brings the same tools: put wrappers for
+// `zig clang` and `zig wasm-ld` on the PATH under the names clang and wasm-ld.
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";

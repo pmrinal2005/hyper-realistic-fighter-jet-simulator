@@ -57,6 +57,19 @@ export function tileU8(s: Uint8Array): Uint8Array {
   return o;
 }
 
+/** For every 4 x 4 block of height-map quads, shared borders included: its highest value, and how far it strays from the plane patch through its corners. 512 x 512 pairs. Behind them the highest value of every 16 x 16 block, 128 x 128. */
+export function rangeGrid(h: Uint16Array): Uint16Array {
+  const G = N >> 2, m = N - 1, o = new Uint16Array(G * G * 2 + (G * G) / 16), top = G * G * 2;
+  for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) {
+    const x0 = i * 4, x1 = (x0 + 4) & m, r0 = j * 4 * N, r1 = ((j * 4 + 4) & m) * N, a = h[r0 + x0], b = h[r0 + x1], c = h[r1 + x0], d = h[r1 + x1]; let hi = H_OFF / H_SCALE, dev = 0; // nothing lies lower than the sea's surface
+    for (let y = 0; y <= 4; y++) for (let x = 0, r = ((j * 4 + y) & m) * N; x <= 4; x++) {
+      const v = h[r + ((x0 + x) & m)], p = ((a * (4 - x) + b * x) * (4 - y) + (c * (4 - x) + d * x) * y) / 16, e = Math.abs(v - p); if (v > hi) hi = v; if (e > dev) dev = e;
+    }
+    const k = (j * G + i) * 2, q = top + (j >> 2) * (G >> 2) + (i >> 2); o[k] = hi; o[k + 1] = Math.ceil(dev); if (hi > o[q]) o[q] = hi;
+  }
+  return o;
+}
+
 /** Conservative 128² max-height grid (each cell includes its neighbours). */
 export function maxGrid(h: Uint16Array): Float32Array {
   const G = 128, st = N / G, a = new Float32Array(G * G), o = new Float32Array(G * G);

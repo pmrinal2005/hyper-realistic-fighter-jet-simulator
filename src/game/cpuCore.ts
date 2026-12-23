@@ -13,7 +13,7 @@ import { P } from "./env";
 import { clamp, mulberry, wrapD, wrapPi } from "./math";
 import { apply, Bump, constants, CTX, DO, F, FO, I, MAP, native, SKY_CELLS, SKY_MEM, STACK, STRIP_MEM, type Native, type Part } from "./native";
 
-const BIAS = 2 * N, CURV = 1 / (2 * 6371000), FB = 14, BIN = 300, KM = 1400;
+const BIAS = 2 * N, FB = 14, BIN = 300;
 /** Polar texels one pass may use. */
 const TX = 2_200_000;
 
@@ -57,7 +57,7 @@ const vmap = (s: number): number => (s > 1 ? 2 - 1 / s : s < -1 ? -2 - 1 / s : s
 function bind(n: Native, c: number): void {
   const w = n.i32, o = c >> 2, set = (k: number, a: number[]) => a.forEach((v, i) => { w[o + k + i] = v; });
   set(I.HM, MAP.hm); set(I.AL, MAP.al); set(I.EM, MAP.em); set(I.MT, MAP.mt); set(I.DET, MAP.det); set(I.LGT, MAP.lgt); set(I.VOL, MAP.vol);
-  w[o + I.WAVES] = MAP.waves; w[o + I.WISP] = MAP.wisp; w[o + I.MAXC] = MAP.maxC; w[o + I.CIR] = MAP.cir; w[o + I.OCC] = MAP.occ; w[o + I.TONE] = MAP.tone; w[o + I.WTAB] = MAP.wtab; w[o + I.W1] = MAP.w1; w[o + I.W2] = MAP.w2;
+  w[o + I.WAVES] = MAP.waves; w[o + I.WISP] = MAP.wisp; w[o + I.MAXC] = MAP.maxC; w[o + I.MXF] = MAP.mxf; w[o + I.CIR] = MAP.cir; w[o + I.OCC] = MAP.occ; w[o + I.TONE] = MAP.tone; w[o + I.WTAB] = MAP.wtab; w[o + I.W1] = MAP.w1; w[o + I.W2] = MAP.w2;
 }
 /** RGB table to four-lane texels. */
 function putLut(n: Native, at: number, l: Float32Array): void { for (let i = 0, o = at >> 2; i < SE * SA; i++, o += 4) { n.f32[o] = l[i * 3]; n.f32[o + 1] = l[i * 3 + 1]; n.f32[o + 2] = l[i * 3 + 2]; n.f32[o + 3] = 0; } }
@@ -79,8 +79,8 @@ export class Strip {
   readonly n: Native;
   /** What is left of this worker's memory. */
   readonly room: Bump;
-  private a: Record<"c" | "dist" | "invD" | "dTex" | "camK" | "lev" | "skip" | "kInv" | "slope" | "cosr" | "secr" | "fog" | "cola" | "rowT" | "dep" | "flag" | "wi" | "wh" | "ww" | "wy" | "col" | "wf" | "ws" | "ct" | "cz" | "sk" | "erow" | "efr" | "re" | "sky" | "cela" | "clo" | "chi" | "skye" | "hze" | "lut" | "pol" | "idp" | "tdp" | "flt" | "cld" | "clz" | "lo" | "hi" | "bn" | "bc" | "blm" | "rows", number>;
-  private K = 0; private grow = 0; private hMax = 3000; private lutOk = false; private worldOk = false; private sunOk = false; private lightOk = false;
+  private a: Record<"c" | "lev" | "glv" | "grx" | "grz" | "slope" | "cosr" | "secr" | "fog" | "cola" | "rowT" | "dep" | "flag" | "wi" | "wh" | "ww" | "wy" | "col" | "wf" | "ws" | "ct" | "cz" | "sk" | "erow" | "efr" | "re" | "sky" | "cela" | "clo" | "chi" | "skye" | "hze" | "lut" | "pol" | "idp" | "tdp" | "flt" | "cld" | "clz" | "lo" | "hi" | "bn" | "bc" | "blm" | "rows", number>;
+  private hMax = 3000; private lutOk = false; private worldOk = false; private sunOk = false; private lightOk = false;
   private next: Float32Array | null = null; private job: PassJob | null = null; private p = new Float64Array(P.SIZE);
   private lay: Layout = { pitch: 0, x: 0, y: 0, z: 0, uS: 1, vS: 1, c0: 0, nC: 0, rB: 0, stride: 0, ds: 0, fh: 0, pole: 0, az0: 0 };
   private CS = 4; private RT = 0; private rE = 0; private rl0 = 0; private NR = 0; private nL = 0;
@@ -94,12 +94,12 @@ export class Strip {
     this.n = native(mem, stack + STACK, plain);
     const f = (k: number) => b.take(k * 4), g = (k: number) => b.take(k * 16), R = 9100;
     const a = (this.a = {
-      c: b.take(CTX), dist: f(KM), invD: f(KM), dTex: f(KM), camK: f(KM), lev: b.take(KM), skip: b.take(KM * 2), kInv: f(1024), slope: f(R), cosr: f(R), secr: f(R), fog: g(FB + 1), cola: g(8400), rowT: f(8400),
+      c: b.take(CTX), lev: b.take(1024), glv: b.take(1024), grx: f(R), grz: f(R), slope: f(R), cosr: f(R), secr: f(R), fog: g(FB + 1), cola: g(8400), rowT: f(8400),
       dep: f(R), flag: b.take(R), wi: f(R), wh: f(R), ww: f(R), wy: f(R), col: g(R), wf: f(R), ws: f(R), ct: g(2400), cz: f(4800), sk: g(2400), erow: f(128), efr: f(128), re: f(32), sky: g(TX / 16 + 8000), cela: g(2200), clo: f(2200), chi: f(2200), skye: f(2400), hze: f(2400), lut: g(SA * SE),
       pol: b.take(TX * 4), idp: b.take(TX / 4 + 80000), tdp: b.take(TX + 320000), flt: b.take(TX / 64 + 20000), cld: g(TX / 16 + 8000), clz: f(TX / 8 + 16000), lo: f(8400), hi: f(8400), bn: g(BINX * BINY), bc: f(BINX * BINY), blm: g(BINX * BINY), rows: b.take(TX * 4 + 9000 * 40),
     });
     constants(this.n, film); bind(this.n, a.c);
-    const w = this.n.i32, S: [number, number][] = [[I.DIST, a.dist], [I.INVD, a.invD], [I.DTEX, a.dTex], [I.CAMK, a.camK], [I.LEV, a.lev], [I.SKIP, a.skip], [I.KINV, a.kInv], [I.SLOPE, a.slope], [I.COSR, a.cosr], [I.SECR, a.secr], [I.FOG, a.fog], [I.COLA, a.cola], [I.TMPC, a.rowT], [I.DEP, a.dep], [I.FLAG, a.flag], [I.WI, a.wi], [I.WH, a.wh], [I.WW, a.ww], [I.WY, a.wy], [I.COL, a.col], [I.WF, a.wf], [I.WS, a.ws], [I.CT, a.ct], [I.CZ, a.cz], [I.SK, a.sk], [I.EROW, a.erow], [I.EFR, a.efr], [I.RE, a.re], [I.SKY, a.sky], [I.CELA, a.cela], [I.CLO, a.clo], [I.CHI, a.chi], [I.SKYE, a.skye], [I.HZE, a.hze], [I.LUT, a.lut], [I.POL, a.pol], [I.IDP, a.idp], [I.TDP, a.tdp], [I.FLT, a.flt], [I.CLD, a.cld], [I.CLZ, a.clz], [I.ROWLO, a.lo], [I.ROWHI, a.hi], [I.BN, a.bn], [I.BC, a.bc], [I.RCL, MAP.sky[0].rcl]];
+    const w = this.n.i32, S: [number, number][] = [[I.LEV, a.lev], [I.GLV, a.glv], [I.GRX, a.grx], [I.GRZ, a.grz], [I.SLOPE, a.slope], [I.COSR, a.cosr], [I.SECR, a.secr], [I.FOG, a.fog], [I.COLA, a.cola], [I.TMPC, a.rowT], [I.DEP, a.dep], [I.FLAG, a.flag], [I.WI, a.wi], [I.WH, a.wh], [I.WW, a.ww], [I.WY, a.wy], [I.COL, a.col], [I.WF, a.wf], [I.WS, a.ws], [I.CT, a.ct], [I.CZ, a.cz], [I.SK, a.sk], [I.EROW, a.erow], [I.EFR, a.efr], [I.RE, a.re], [I.SKY, a.sky], [I.CELA, a.cela], [I.CLO, a.clo], [I.CHI, a.chi], [I.SKYE, a.skye], [I.HZE, a.hze], [I.LUT, a.lut], [I.POL, a.pol], [I.IDP, a.idp], [I.TDP, a.tdp], [I.FLT, a.flt], [I.CLD, a.cld], [I.CLZ, a.clz], [I.ROWLO, a.lo], [I.ROWHI, a.hi], [I.BN, a.bn], [I.BC, a.bc], [I.RCL, MAP.sky[0].rcl]];
     for (const [k, v] of S) w[(a.c >> 2) + k] = v;
   }
 
@@ -196,19 +196,12 @@ export class Strip {
 
   /** Per-pass tables and the native context. */
   private tables(sky: SkyMeta | null): void {
-    const { f32, f64, i32, u8, u16 } = this.n, q = this.lay, p = this.p, a = this.a, g = p[P.GR], CY = p[1], dist = a.dist >> 2, invD = a.invD >> 2, dTex = a.dTex >> 2, camK = a.camK >> 2, kInv = a.kInv >> 2, sl = a.slope >> 2, co = a.cosr >> 2, se = a.secr >> 2, { vS } = q, { RT, CS } = this;
-    if (g !== this.grow) {
-      this.grow = g;
-      let d = 2.5, k = 0;
-      while (d < 47000 && k < KM - 1) { f32[dist + k] = d; f32[invD + k] = 1 / d; f32[dTex + k] = d / TEXEL; k++; d += Math.max(2.4, d * g * (1 + d * 5e-5)); }
-      this.K = k;
-      for (let i = 0, j = 0; i < 1024; i++) { const t = (i / 4.6) ** 2; while (j < k - 1 && f32[dist + j + 1] < t) j++; i32[kInv + i] = Math.max(0, j - 1); }
-      for (let i = 0, n = 0; i < k; i++) { while (n < k - 1 && f32[dist + n + 1] < f32[dist + i] + 370) n++; u16[(a.skip >> 1) + i] = Math.max(0, n - i - 1); }
-    }
-    const K = this.K, agl = Math.max(90, CY - this.groundAt(p[0], p[2]));
-    for (let k = 0; k < K; k++) {
-      const d = f32[dist + k]; f32[camK + k] = CY + d * d * CURV;
-      const foot = Math.max(d / vS, Math.min((d * d) / (agl * vS), d * 0.05) * 0.4, d * g * 0.42), l = Math.log2(foot / TEXEL) + 0.35; u8[a.lev + k] = l < 0 ? 0 : l > LEVELS - 1 ? LEVELS - 1 : l | 0;
+    const { f32, f64, i32, u8 } = this.n, q = this.lay, p = this.p, a = this.a, g = p[P.GR], CY = p[1], sl = a.slope >> 2, co = a.cosr >> 2, se = a.secr >> 2, { vS } = q, { RT, CS } = this;
+    // by square root of distance: mip level the height is read from, and the coarsest one the ground's footprint allows
+    const agl = Math.max(90, CY - this.groundAt(p[0], p[2]));
+    for (let k = 0; k < 1024; k++) {
+      const d = ((k + 0.5) / 4.6) ** 2, foot = Math.max(d / vS, Math.min((d * d) / (agl * vS), d * 0.05) * 0.4), l = Math.log2(foot / TEXEL) + 0.35, t = d * g;
+      u8[a.lev + k] = l < 0 ? 0 : l > LEVELS - 1 ? LEVELS - 1 : l | 0; u8[a.glv + k] = t < 145 ? 0 : t < 310 ? 1 : 2;
     }
     // aerial perspective: mean extinction between the camera and a target altitude
     const mh = p[P.MH], eR = Math.exp(-CY / 8000), eM = Math.exp(-CY / 1500), eF = Math.exp(-CY / mh);
@@ -224,8 +217,8 @@ export class Strip {
     for (let i = 0; i < P.SIZE; i++) f32[fo + i] = p[i];
     f64[(a.c + DO) >> 3] = p[0] / TEXEL + BIAS; f64[((a.c + DO) >> 3) + 1] = p[2] / TEXEL + BIAS;
     const hz = skyRow(0.012), hI = Math.min(SE - 2, hz | 0);
-    f32[fo + F.VS] = vS; f32[fo + F.US] = q.uS; f32[fo + F.HMAX] = this.hMax; f32[fo + F.AZ0] = q.az0; f32[fo + F.C0] = q.c0; f32[fo + F.HZI] = hI; f32[fo + F.HZF] = hz - hI; f32[fo + F.HZT] = 0.4 * Math.min(1, p[P.MI] * 2500);
-    w[o + I.K] = K; w[o + I.CS] = CS; w[o + I.RL0] = this.rl0; w[o + I.NR] = this.NR; w[o + I.RB] = q.rB; w[o + I.STRIDE] = q.stride; w[o + I.NL] = this.nL; w[o + I.POLE] = q.pole; w[o + I.DS] = q.ds; w[o + I.NC] = q.nC;
+    f32[fo + F.VS] = vS; f32[fo + F.IVS] = 1 / vS; f32[fo + F.GK] = g * 0.45; f32[fo + F.US] = q.uS; f32[fo + F.HMAX] = this.hMax; f32[fo + F.AZ0] = q.az0; f32[fo + F.C0] = q.c0; f32[fo + F.HZI] = hI; f32[fo + F.HZF] = hz - hI; f32[fo + F.HZT] = 0.4 * Math.min(1, p[P.MI] * 2500);
+    w[o + I.CS] = CS; w[o + I.RL0] = this.rl0; w[o + I.NR] = this.NR; w[o + I.RB] = q.rB; w[o + I.STRIDE] = q.stride; w[o + I.NL] = this.nL; w[o + I.POLE] = q.pole; w[o + I.DS] = q.ds; w[o + I.NC] = q.nC;
     if (sky) {
       const b = MAP.sky[sky.buf];
       w[o + I.GC] = b.g; w[o + I.GZ] = b.z; w[o + I.RCL] = b.rcl; w[o + I.GJ0] = sky.j0; w[o + I.GNJ] = sky.nj; w[o + I.GR0] = sky.r0; w[o + I.GNR] = sky.nr; w[o + I.GNA] = sky.na;
