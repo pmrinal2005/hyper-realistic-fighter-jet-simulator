@@ -56,7 +56,7 @@ export class Panel {
     put("adi", -1, y1); put("hsi", -1, y2); put("ias", -2, y1); put("g", -2, y2); put("turn", -3, y1); put("vsi", -3, y2);
     put("alt", 1, y1); put("ralt", 1, y2); put("e0", 2, y1); put("e1", 2, y2); put("clock", 3, y1); put("stat", 3, y2);
     const edge = cx + s / 2 + r * 1.35 + (n - 1) * step + r * 1.35;
-    this.lever = { x: VW - edge > 30 * dpr ? edge + (VW - edge) * 0.42 : 0, y: vh + ph * 0.24, h: ph * 0.6 };
+    this.lever = { x: VW - edge > 30 * dpr && !matchMedia("(pointer: coarse)").matches ? edge + (VW - edge) * 0.42 : 0, y: vh + ph * 0.24, h: ph * 0.6 };
     const lw = Math.min(s * 0.3, 78 * dpr); this.lamps = [0, 1, 2, 3, 4].map((i) => cx + (i - 2) * (lw + 4 * dpr) - lw / 2); this.lamps.push(lw);
     this.paint(); this.stamp++; this.bow = null;
   }

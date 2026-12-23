@@ -7,7 +7,7 @@ import { SCALAR, SIMD } from "./native.gen";
 export { F, I, JS } from "./native.gen";
 
 type Fn = (ctx: number, ...a: number[]) => void;
-export interface Exports { columns: Fn; cells: Fn; sharp: Fn; flatmap: Fn; grid: Fn; dilate: Fn; warp: Fn; grow: Fn; lay: Fn; spread: Fn; frost: Fn; turn: Fn; place: Fn; seam: Fn; skyblocks: Fn; skydilate: Fn; mirror: Fn; jetxf: Fn; jetfill: Fn; jetlight: Fn; jetshade: Fn; __stack_pointer: WebAssembly.Global }
+export interface Exports { columns: Fn; cells: Fn; sharp: Fn; flatmap: Fn; grid: Fn; dilate: Fn; warp: Fn; grow: Fn; lay: Fn; blit: Fn; spread: Fn; frost: Fn; turn: Fn; place: Fn; seam: Fn; skyblocks: Fn; skydilate: Fn; mirror: Fn; jetxf: Fn; jetfill: Fn; jetlight: Fn; jetshade: Fn; __stack_pointer: WebAssembly.Global }
 export interface Native {
   mem: WebAssembly.Memory; ex: Exports; simd: boolean;
   f32: Float32Array; f64: Float64Array; i32: Int32Array; u16: Uint16Array; u8: Uint8Array;

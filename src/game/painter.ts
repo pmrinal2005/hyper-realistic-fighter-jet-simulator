@@ -87,7 +87,8 @@ export class Painter {
     const l = v.lay;
     if (cut) this.hold = true;
     if (cut || (!this.pass && now - this.t0 >= this.passGap)) {
-      const T = cut || !l ? 0 : (this.passMs + 8) / 1000, q = p.slice(), lead = Math.min(0.28, T * 1.5), lut = this.lutFor[0] ? this.lut : null; this.lutFor[0] = false;
+      const T = cut || !l ? 0 : (this.passMs + 8) / 1000, q = p.slice(); if (cut) q[P.Q] = Math.min(q[P.Q], 0.5); // after a cut the first picture has to be quick, the next one sharp
+      const lead = Math.min(0.28, T * 1.5), lut = this.lutFor[0] ? this.lut : null; this.lutFor[0] = false;
       // shade from where the camera will be in the middle of the time this pass is on screen
       q[0] += this.vel[0] * lead; q[2] += this.vel[2] * lead; q[1] = Math.max(this.ground(q[0], q[2]) + 2.5, p[1] + this.vel[1] * lead);
       const views = this.views(p, T), n = this.pool.length, id = ++this.id; this.t0 = now; this.pass = { id, p: q, left: n, t0: now, bins: [], tx: 0, ms: 0 };

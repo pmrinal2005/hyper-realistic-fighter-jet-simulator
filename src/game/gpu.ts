@@ -24,7 +24,7 @@ const float PI=3.14159265,TX=24.,CURV=1./12742000.,CTILE=24576.;
 uniform sampler2D uSky,uT,uN;uniform sampler3D uV,uV1,uL;
 vec3 ray(vec2 f){vec2 q=f-.5*vec2(U[${P.W}],U[${P.H}]);return normalize(V3(${P.F})*U[${P.FOC}]+V3(${P.R})*q.x+V3(${P.U})*q.y);}
 vec3 sky(vec3 d){float a=abs(atan(d.x,-d.z)-U[${P.SZ}]);a=mod(a,2.*PI);a=a>PI?2.*PI-a:a;float e=asin(clamp(d.y,-1.,1.))/(PI*.5),s=e<0.?-sqrt(-e):sqrt(e);
- return texture(uSky,(vec2(sqrt(a/PI)*${SA - 1}.,(s*.5+.5)*${SE - 1}.)+.5)/vec2(${SA}.,${SE}.)).rgb*EX*V3(${P.FG});}
+ vec3 c=texture(uSky,(vec2(sqrt(a/PI)*${SA - 1}.,(s*.5+.5)*${SE - 1}.)+.5)/vec2(${SA}.,${SE}.)).rgb*EX*V3(${P.FG});return max(vec3(0.),mix(vec3(dot(c,vec3(.24,.64,.12))),c,U[${P.SAT}]));}
 vec3 fogc(vec3 d){vec3 c=sky(normalize(vec3(d.x,0.012*length(d.xz)+1e-5,d.z)));float l=dot(c,vec3(1./3.));return mix(c,l*vec3(1.,1.01,1.03),.4*min(1.,U[${P.MI}]*2500.));}
 float mx(float h,float y0,float y1){return abs(y0-y1)<2.?exp(-y0/h):h*(exp(-y1/h)-exp(-y0/h))/(y0-y1);}
 vec3 trans(float y1,float d){float y0=U[1];return exp(-d*(V3(${P.FR})*mx(8000.,y0,y1)+U[${P.FM}]*mx(1500.,y0,y1)+U[${P.MI}]*mx(U[${P.MH}],y0,y1)));}
@@ -54,8 +54,8 @@ vec3 landc(vec3 p,float d,vec3 rd){
  vec2 q=tu+sk*p.y;int ch=mt<58.?2:mt<165.?0:1,c2=mt<58.?2:0;
  float px=d/U[${P.FOC}];
  #define DT(m,c) (textureLod(uD,q*m/512.,log2(max(1.,px*m*512./(512.*TX))))[c]*255.-128.)
- dl+=DT(5.,c2)*max(0.,1.-d*1.1e-4)*.0098+DT(20.,ch)*max(0.,1.-d*2.6e-4)*.0098+DT(1.25,c2)*smoothstep(3000.,7000.,d)*max(0.,1.-d*4e-5)*.0085+DT(74.,ch)*max(0.,1.-d*1.6e-3)*.0075;
- dl=max(.1,dl);float w=U[${P.WE}],wk=1.-.3*w;vec3 c=al*(LC*wk*shade(p)*s*dl+(AM*wk+glow(p))*(.42+.58*dl));
+ dl+=DT(5.,c2)*max(0.,1.-d*1.1e-4)*.0117+DT(20.,ch)*max(0.,1.-d*2.6e-4)*.0121+DT(1.25,c2)*smoothstep(3000.,7000.,d)*max(0.,1.-d*4e-5)*.0102+DT(74.,ch)*max(0.,1.-d*1.6e-3)*.0099;
+ dl=max(.1,dl);float w=U[${P.WE}],wk=1.-.3*w;float mv=DT(.625,c2)*max(0.,1.-d*1.1e-4)*.0078;vec3 L=LC*wk*shade(p),c=al*vec3(1.+mv*.15,1.+mv*.045,1.-mv*.13)*(L*s*dl+(AM*wk+glow(p)+L*vec3(1.12,.94,.72)*max(0.,1.-s)*.14)*(.18+.82*dl));
  if(U[${P.EM}]>0.){float m=textureLod(uE,(tu+.5)/${N}.,l).r,ni=U[${P.NI}];if(m>0.)c+=mt>80.?vec3(m,m*m*.42,m*m*m*.1)*(.5+ni)*3.2:m*(ni>.03?ni*2.8:0.)*vec3(1.,.62,.27);}
  return c;}
 vec3 airsky(vec3 r){vec3 c=sky(r);float cv=U[${P.CV}];if(r.y>.004&&CAM.y<U[${P.CT}]){float t0=max(0.,(U[${P.CB}]-CAM.y)/r.y),t1=(U[${P.CT}]-CAM.y)/r.y,T=1.,S=0.;if(t0<30000.){float dt=min((t1-t0)/7.,900.);for(int i=0;i<7;i++){vec3 q=CAM+r*(t0+dt*(float(i)+.5));float d=min(1.,dens(q,true));if(d>0.){float a=T*(1.-exp(-d*U[${P.CD}]*dt*.7));S+=a*lit(q);T-=a;}}float f=1.-t0/30000.;vec3 cl=V3(${P.CC})*S*.85+AM*.62*(1.-T);c=mix(c,c*T+cl,f);}}return c;}
@@ -104,9 +104,13 @@ vec3 stars(vec3 d){float a=-U[${P.SA}],L=.66323;vec3 e1=vec3(1.,0.,0.),e3=vec3(0
  vec3 g=q*92.,b=floor(g);for(int i=0;i<8;i++){vec3 k=b+vec3(i&1,(i>>1)&1,(i>>2)&1)-0.;float r=h1(k);if(r>.93){vec3 s=normalize(k+.5+(vec3(h1(k+7.),h1(k+13.),h1(k+29.))-.5)*.7);float x=1.-dot(s,q),m=pow((r-.93)/.07,7.)*2.4+.09;c+=m*exp(-x*2.6e6/(1.+m))*mix(vec3(1.,.86,.7),vec3(.78,.88,1.1),h1(k+3.))*(1.+.2*(1.-d.y)*sin(TM*7.+r*900.));}}
  float gy=q.y*cos(1.05)+q.z*sin(1.05),bb=-q.y*sin(1.05)+q.z*cos(1.05),l=atan(gy,q.x)*40.74;float m=exp(-bb*bb/.04)*(.62+(texture(uN,vec2(l,bb*190.)/256.).r-.5)*.92)-exp(-bb*bb/.003)*max(0.,texture(uN,vec2(l*2.,bb*420.)/256.).r-.38)*1.07;
  return (c*.34+max(0.,m)*.0036*EX*vec3(.9,.95,1.12))*min(1.,d.y*5.);}
+float wz(vec2 p){return texture(uN,(p+.5)/256.).r*255.-128.;}
+// folded curtains in six slices, green at the hem, violet at the top; same field as the software core
+vec3 aurora(vec3 d){float t=U[${P.AUT}],ih=1./(d.y+.12);vec3 A=vec3(0.);for(int k=0;k<6;k++){float n=float(k),h=1.+n*.17,x=d.x*ih*h*21.+1024.+t*.32,z=d.z*ih*h*21.+1024.,w=wz(vec2(x*.42+t*.15,z*.42))*.06,g=abs(wz(vec2(x+w*1.7,z*.34+w)))*.0078,b=max(0.,1.-g*6.2),r=.55+.0045*wz(vec2(x*5.1+w*3.,z*.22+t*.2)),f=n*.2;A+=vec3(.05+.5*f*f,.85*(1.-f)+.04,.34+.42*f)*b*b*max(0.,r)*(1.-.72*f);}return A*U[${P.AU}]*min(1.,d.y*5.)*(1.-.55*d.y);}
 void main(){ivec2 q=ivec2(gl_FragCoord.xy);vec2 uv=gl_FragCoord.xy/vec2(U[${P.W}],U[${P.H}]);vec4 s=texelFetch(uScene,q,0),c=texture(uCl,uv),e=texture(uCd,uv);vec3 rd=ray(gl_FragCoord.xy),r=s.rgb;float D=e.r*10.;bool isSky=s.a>59500.;
  if(isSky){vec3 sd=V3(${P.DV});float a=sqrt(max(0.,2.-2.*dot(rd,sd))),moon=U[${P.MN}],rad=moon>0.?.0095:.0068,k=clamp((rad-a)*U[${P.FOC}]+.5,0.,1.),fo=max(0.,1.-a/(moon>0.?.045:.085));
   if(U[${P.NI}]>.03&&rd.y>.01)r+=stars(rd)*U[${P.NI}]*(1.-k);
+   if(U[${P.AU}]>.01&&rd.y>.02)r+=aurora(rd);
   r=r*(1.-e.g)+V3(${P.CC})*e.b+AM*e.g*.3;
   if(moon>0.){float t=1.;if(k>0.){vec3 x=normalize(cross(sd,vec3(0.,1.,0.)));vec2 m=vec2(dot(rd,x),dot(rd,cross(x,sd)))/rad;t-=.3*exp(-dot(m-vec2(-.35,.35),m-vec2(-.35,.35))/.176)+.26*exp(-dot(m-vec2(.25,.42),m-vec2(.25,.42))/.09)+.24*exp(-dot(m+vec2(.55,.1),m+vec2(.55,.1))/.13)+.2*exp(-dot(m-vec2(.45,.02),m-vec2(.45,.02))/.07);}r+=V3(${P.DC})*(k*t*.5+.022*fo*fo*fo+.05*exp(-max(0.,a-rad)*260.));}
   else r+=V3(${P.DC})*(k+.05*exp(-max(0.,a-rad)*210.)+.0042*fo*fo*fo);

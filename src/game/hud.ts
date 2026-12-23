@@ -20,6 +20,8 @@ export interface HudIn {
   /** Steering cursor in device pixels, or null on touch. */
   cur: { x: number; y: number } | null;
   note: string; noteT: number;
+  /** Height at the top edge taken by the page's own controls, device pixels. */
+  top: number;
   hidden: (sx: number, sy: number, hd: number) => boolean;
 }
 
@@ -30,7 +32,7 @@ export class Hud {
 
   private ink(col: string, w: number): void {
     const c = this.c;
-    c.strokeStyle = "rgba(0,14,10,.36)"; c.lineWidth = w + 2.1 * this.u; c.stroke();
+    c.strokeStyle = "rgba(0,14,10,.5)"; c.lineWidth = w + 2.3 * this.u; c.stroke();
     c.strokeStyle = col; c.lineWidth = w; c.stroke();
   }
   /** Text with a soft shadow. Strings that keep coming back are drawn once and then copied, which is several times cheaper. */
@@ -39,7 +41,7 @@ export class Hud {
     if (!e) { if (this.words.size > 420) this.words.clear(); this.words.set(key, (e = { n: 0, cv: null, w: 0, h: 0 })); }
     if (!e.cv && ++e.n > 5) {
       const px = parseInt(/(\d+)px/.exec(c.font)?.[1] ?? "12"), w = Math.ceil(c.measureText(s).width) + 6, h = Math.ceil(px * 1.5) + 4, cv = canvas(w, h), g = ctx2d(cv); g.font = c.font; g.textBaseline = "middle"; g.textAlign = "left";
-      g.fillStyle = "rgba(0,14,10,.55)"; g.fillText(s, 3 + this.u, h / 2 + this.u); g.fillStyle = col; g.fillText(s, 3, h / 2); e.cv = cv; e.w = w; e.h = h;
+      g.strokeStyle = "rgba(0,16,12,.62)"; g.lineWidth = 3.2 * this.u; g.lineJoin = "round"; g.strokeText(s, 3, h / 2); g.fillStyle = col; g.fillText(s, 3, h / 2); e.cv = cv; e.w = w; e.h = h;
     }
     if (e.cv) { c.drawImage(e.cv, Math.round(x - (al === "center" ? e.w / 2 : al === "right" ? e.w - 3 : 3)), Math.round(y - e.h / 2)); return; }
     c.fillStyle = "rgba(0,14,10,.55)"; c.fillText(s, x + this.u, y + this.u); c.fillStyle = col; c.fillText(s, x, y);
@@ -93,7 +95,7 @@ export class Hud {
   private readouts(h: HudIn): void {
     const { sim, VW, VH } = h, c = this.c, u = this.u, cx = VW / 2, cy = VH / 2, dx = Math.min(VW * 0.36, 300 * u), v = sim.vel, hdg = ((Math.atan2(v[0], -v[2]) / DEG) + 360) % 360;
     // heading tape
-    const ty = 44 * u, pp = 4.1 * u; c.textAlign = "center"; this.font(11); c.globalAlpha = 0.95;
+    const ty = 44 * u + h.top, pp = 4.1 * u; c.textAlign = "center"; this.font(11); c.globalAlpha = 0.95;
     c.beginPath();
     for (let d = Math.ceil((hdg - 30) / 5) * 5; d <= hdg + 30; d += 5) {
       const x = cx + (d - hdg) * pp, m = ((d % 360) + 360) % 360, big = d % 10 === 0;
@@ -103,7 +105,7 @@ export class Hud {
     c.moveTo(cx - 5 * u, ty + 15 * u); c.lineTo(cx, ty + 9 * u); c.lineTo(cx + 5 * u, ty + 15 * u); this.ink(G, 1.2 * u);
     this.font(14, 700); this.txt(String(Math.round(hdg) % 360).padStart(3, "0"), cx, ty - 9 * u, G);
 
-    const box = (x: number, s: string) => { const w = 72 * u, k = 25 * u; c.beginPath(); c.rect(x - w / 2, cy - k / 2, w, k); c.fillStyle = "rgba(0,16,11,.28)"; c.fill(); this.ink(G, 1.3 * u); this.font(16, 700); c.textAlign = "center"; this.txt(s, x, cy + u, G); };
+    const box = (x: number, s: string) => { const w = 72 * u, k = 25 * u; c.beginPath(); c.rect(x - w / 2, cy - k / 2, w, k); c.fillStyle = "rgba(0,16,11,.46)"; c.fill(); this.ink(G, 1.3 * u); this.font(16, 700); c.textAlign = "center"; this.txt(s, x, cy + u, G); };
     box(cx - dx, String(Math.round(sim.ias[0] * KT))); box(cx + dx, String(Math.round((sim.pos[1] * FT) / 10) * 10));
     this.font(11); c.textAlign = "left";
     const L = cx - dx - 36 * u, R = cx + dx - 36 * u, vs = Math.round((v[1] * FT * 60) / 100) * 100;

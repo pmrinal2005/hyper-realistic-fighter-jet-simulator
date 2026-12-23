@@ -23,7 +23,7 @@ import { Net, type Peer, type RoomCfg, type Welcome, type Wire } from "./net";
 import { Painter } from "./painter";
 import { Panel } from "./panel";
 import { BIG, dress, J, JOB, SLOTS } from "./raster";
-import { Scene, type Bolt } from "./scene";
+import { Scene, type Bolt, type SceneIn } from "./scene";
 import { DS, KIND, MF, MJ, MS, ND, NM, Sim, ST } from "./sim";
 
 export interface Settings {
@@ -144,7 +144,7 @@ export class Engine {
       this.el.gl.style.display = this.gpu ? "block" : "none"; this.el.root.dataset.gpu = String(!!this.gpu);
       this.painter = new Painter(this.pool, this.aux, this.viewer, (x, z) => this.sim.ground(x, z));
       this.painter.jetGap = this.small ? 30 : 14; this.painter.passGap = this.small ? 70 : 55; this.painter.skyGap = this.small ? 460 : 260; this.painter.thrift = this.small ? Number(q.get("thrift") ?? 5) : 0; this.hush = this.small ? Number(q.get("hush") ?? 2) : 0;
-      this.scene = new Scene(this.vc);
+      this.scene = new Scene(this.vc); if (this.viewer) this.scene.preload(this.viewer);
       this.put({ gpu: !!this.gpu });
       this.listen();
       await this.load(this.ui.seed);
@@ -382,21 +382,23 @@ export class Engine {
 
     const c = this.vc, ps = this.el.panel.style, slide = smooth(0.25, 1, ck);
     c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = "source-over"; c.globalAlpha = 1;
+    const b = this.bolt; b.t += dt; b.amp = b.t < 0.5 ? Math.max(0, 1 - b.t * 2) * (0.55 + 0.45 * Math.sin(b.t * 70)) : 0;
+    const scene: SceneIn = { sim, env, p, painter, VW, VH: vh, world: this.thumb, grid: !this.gpu, cockpit: ck, budget: this.gpu ? 6e6 : [2.6e6, 1.9e6, 1.2e6][this.tier], bolt: b.amp > 0 ? b : null, time: this.time, dt, dpr, holes: title ? this.glass : [] };
     if (this.gpu) { this.gpu.draw(p, VW, vh, this.time); const hpx = `${vh / dpr}px`, gs = this.el.gl.style; if (gs.height !== hpx) gs.height = hpx; c.clearRect(0, 0, VW, VH); }
     else {
       // once the cockpit is up its painted parts live in the picture itself; a canvas that is overwritten whole needs no copy of its old contents
       const up = slide > 0.999, v = viewer!; if (slide > 0.002) this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]);
       if (up) { if (this.baked !== this.panel.stamp) { const d = this.panel.still(); this.baked = v.cockpit(d.data, VW, VH, vh) ? this.panel.stamp : -2; } } else { if (this.baked !== -1) { v.cockpit(null); this.baked = -1; } if (vh < VH) v.blank(VW, VH, vh); }
-      v.glass = this.glass; c.putImageData(v.render(p, VW, vh, this.level, VH), 0, 0);
+      v.glass = this.glass; v.under = env.sky ? () => this.scene.under(scene, v) : null; c.putImageData(v.render(p, VW, vh, this.level, VH), 0, 0);
       if (ck > 0.5 && env.w.rain > 0.05 && now - this.thumbT > 90) { this.thumbT = now; this.shrink(vh); }
     }
     // the pause menu frosts everything, so there is nothing to draw on top
     if (this.ui.paused && this.glass.length) { this.stats(); this.frames++; const all = performance.now() - t0; this.cost[1] = all - this.cost[0]; if (!frozen) this.govern(now, gap, period, all); return; }
-    const b = this.bolt; b.t += dt; b.amp = b.t < 0.5 ? Math.max(0, 1 - b.t * 2) * (0.55 + 0.45 * Math.sin(b.t * 70)) : 0;
-    this.scene.draw({ sim, env, p, painter, VW, VH: vh, world: this.gpu ? this.el.gl : this.thumb, grid: !this.gpu, cockpit: ck, budget: this.gpu ? 6e6 : [1.9e6, 1.1e6, 6e5][this.tier], bolt: b.amp > 0 ? b : null, time: this.time, dt, dpr, holes: title ? this.glass : [] });
+    scene.world = this.gpu ? this.el.gl : this.thumb;
+    this.scene.draw(scene);
     if (fly) {
       const e = this.scene; e.veil(150, 160, 170, this.mist * 0.55 * ck, VW, vh); e.veil(4, 6, 9, sim.gStrain * 1.05, VW, vh); if (sim.gStrain > 0.72) e.veil(4, 6, 9, (sim.gStrain - 0.72) * 3, VW, vh); e.veil(190, 14, 10, sim.redout * 0.72, VW, vh);
-      this.hud.draw({ c, sim, proj: this.scene.proj, VW, VH: vh, dpr, view: this.camPick, time: this.time, cur: this.ui.touch || this.ui.paused || !sim.inp.active ? null : { x: this.mouse.x * dpr, y: this.mouse.y * dpr }, note: this.note, noteT: this.noteT, hidden: (x, y, d) => { if (!viewer) return false; viewer.probe(x, y); return viewer.dist < d - 70; } });
+      this.hud.draw({ c, sim, proj: this.scene.proj, VW, VH: vh, dpr, view: this.camPick, time: this.time, cur: this.ui.touch || this.ui.paused || !sim.inp.active ? null : { x: this.mouse.x * dpr, y: this.mouse.y * dpr }, note: this.note, noteT: this.noteT, top: this.ui.touch || innerWidth <= 720 ? (innerWidth <= 720 ? 104 : 42) * dpr : 0, hidden: (x, y, d) => { if (!viewer) return false; viewer.probe(x, y); return viewer.dist < d - 70; } });
     }
     if (slide > 0.002) {
       this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]);

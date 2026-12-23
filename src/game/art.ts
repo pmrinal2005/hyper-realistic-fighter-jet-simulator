@@ -19,8 +19,15 @@ function paint(w: number, h: number, f: (u: number, v: number, o: number[]) => v
 }
 const ga = (x: number, w: number) => Math.exp(-(x / w) * (x / w));
 
+/** Three octaves of smooth value noise, about -0.7 .. 0.7. */
+function turbulence(seed: number): (x: number, y: number) => number {
+  const r = mulberry(seed), g = new Float32Array(4096).map(() => r() * 2 - 1), q = (m: number, n: number) => g[((n & 63) << 6) | (m & 63)];
+  const at = (x: number, y: number) => { const i = Math.floor(x), j = Math.floor(y), a = x - i, b = y - j, fx = a * a * (3 - 2 * a), fy = b * b * (3 - 2 * b), p = q(i, j) + (q(i + 1, j) - q(i, j)) * fx, s = q(i, j + 1) + (q(i + 1, j + 1) - q(i, j + 1)) * fx; return p + (s - p) * fy; };
+  return (x, y) => at(x * 4, y * 4) * 0.55 + at(x * 9 + 17, y * 9 + 5) * 0.3 + at(x * 21 + 3, y * 21 + 29) * 0.15;
+}
+
 /** Cell edge of the smoke and fire sheets (4 x 2 variants). */
-export const PUFF = 96;
+export const PUFF = 128;
 /** Billows built from overlapping spheres, lit from above. hot = flame interior instead. */
 function puffs(seed: number, blobs: number, hot: boolean): Cv {
   const r = mulberry(seed), sets: number[][] = [];
@@ -29,8 +36,9 @@ function puffs(seed: number, blobs: number, hot: boolean): Cv {
     for (let i = 0; i < blobs; i++) { const a = r() * 6.283, q = Math.sqrt(r()) * 0.6; b.push(Math.cos(a) * q, Math.sin(a) * q, (hot ? 0.12 : 0.17) + r() * 0.25); }
     sets.push(b);
   }
+  const curl = turbulence(seed + 1); // curls the outline and roughens the inside
   return paint(PUFF * 4, PUFF * 2, (u, v, o) => {
-    const cx = Math.min(3, (u * 4) | 0), cy = Math.min(1, (v * 2) | 0), x = (u * 4 - cx) * 2 - 1, y = (v * 2 - cy) * 2 - 1, b = sets[cy * 4 + cx];
+    const cx = Math.min(3, (u * 4) | 0), cy = Math.min(1, (v * 2) | 0), x0 = (u * 4 - cx) * 2 - 1, y0 = (v * 2 - cy) * 2 - 1, k0 = cy * 4 + cx, b = sets[k0], nx = curl(x0 + k0 * 7, y0), ny = curl(x0 + k0 * 7 + 40, y0 + 11), x = x0 + nx * 0.13, y = y0 + ny * 0.13;
     let den = 0, sh = 0, w = 0;
     for (let i = 0; i < b.length; i += 3) {
       const dx = (x - b[i]) / b[i + 2], dy = (y - b[i + 1]) / b[i + 2], d = dx * dx + dy * dy;
@@ -38,8 +46,8 @@ function puffs(seed: number, blobs: number, hot: boolean): Cv {
       const z = Math.sqrt(1 - d), k = z * z;
       den += k * 0.7; w += k; sh += k * (0.5 + 0.5 * (z * 0.45 - dy * 0.72 - dx * 0.34));
     }
-    const l = w > 0 ? sh / w : 0.5, e = smooth(1, 0.5, Math.hypot(x, y)), s = hot ? 0.45 + 0.6 * Math.min(1, den * 0.55) : 0.5 + 0.5 * clamp(l * 1.15, 0, 1);
-    o[0] = o[1] = o[2] = s; o[3] = (1 - Math.exp(-den * (hot ? 1.3 : 1.7))) * e;
+    const l = w > 0 ? sh / w : 0.5, e = smooth(1, 0.5, Math.hypot(x0, y0)), q = 1 + (nx + ny) * 0.32, s = hot ? (0.42 + 0.62 * Math.min(1, den * 0.55)) * q : (0.4 + 0.62 * clamp(l * 1.18, 0, 1)) * (0.94 + (nx - ny) * 0.2);
+    o[0] = o[1] = o[2] = s; o[3] = (1 - Math.exp(-den * (hot ? 1.3 : 1.7) * Math.max(0.25, 1 + nx * 1.1))) * e;
   });
 }
 
@@ -79,8 +87,10 @@ export class Art {
   });
   /** Soft annulus: dust rings and the transonic cone. */
   readonly disc = paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, r = Math.hypot(x, y), a = Math.atan2(y, x); o[3] = smooth(0.12, 0.72, r) * smooth(1, 0.76, r) * (0.8 + 0.12 * Math.sin(a * 5) + 0.08 * Math.sin(a * 11 + 1)); });
-  readonly crater = paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, a = Math.atan2(y, x), r = Math.hypot(x, y) * (1.08 + 0.13 * Math.sin(a * 7) + 0.09 * Math.sin(a * 17 + 2)); o[0] = 0.07; o[1] = 0.06; o[2] = 0.05; o[3] = 0.88 * smooth(1, 0.3, r); });
-  readonly ember = paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, a = Math.atan2(y, x), r = Math.hypot(x, y); o[0] = 1; o[1] = 0.36; o[2] = 0.08; o[3] = ga(r - 0.4 - 0.05 * Math.sin(a * 9), 0.07) * (0.55 + 0.45 * Math.sin(a * 23 + 3 * Math.sin(a * 7))) + 0.35 * ga(r, 0.3); });
+  /** Scorched, broken ground, thrown outwards from the middle. */
+  readonly crater = (() => { const n = turbulence(71); return paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, a = Math.atan2(y, x), q = Math.hypot(x, y), r = q * (1.1 + 0.34 * n(x * 1.3, y * 1.3)) + 0.16 * n(Math.cos(a) * 3, Math.sin(a) * 3), k = 0.75 + 0.5 * n(x * 5, y * 5); o[0] = 0.075 * k; o[1] = 0.064 * k; o[2] = 0.054 * k; o[3] = 0.92 * smooth(1, 0.22, r) * smooth(1, 0.8, q); }); })();
+  /** Glowing scraps and small fires scattered through the crater. */
+  readonly ember = (() => { const n = turbulence(83); return paint(128, 128, (u, v, o) => { const x = u * 2 - 1, y = v * 2 - 1, r = Math.hypot(x, y), s = n(x * 6, y * 6) + 0.6 * n(x * 15 + 9, y * 15), k = smooth(0.24, 0.72, s) * smooth(0.85, 0.2, r); o[0] = 1; o[1] = 0.3 + 0.42 * k; o[2] = 0.05 + 0.2 * k * k; o[3] = Math.min(1, k * 0.95 + 0.2 * ga(r, 0.24)); }); })();
   readonly trench = paint(32, 128, (u, v, o) => { const x = Math.abs(u * 2 - 1) * (1.05 + 0.12 * Math.sin(v * 41)); o[0] = 0.08; o[1] = 0.065; o[2] = 0.05; o[3] = 0.85 * smooth(1, 0.35, x) * smooth(0, 0.14, v) * smooth(1, 0.86, v); });
   shadow(jet: number, far: boolean): Cv { const k = jet * 2 + (far ? 1 : 0); return (this.shades[k] ??= planform(JETS[jet].plan, far ? 13 : 4)); }
   private shades: Cv[] = [];
@@ -101,7 +111,7 @@ export class Art {
 /** Multiplied colour variants of a sheet, keyed by a 12-bit colour. */
 export class Tint {
   private m = new Map<number, Cv>();
-  constructor(private base: Cv) {}
+  constructor(readonly base: Cv) {}
   get(r: number, g: number, b: number): Cv {
     const k = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4), hit = this.m.get(k);
     if (hit) return hit;

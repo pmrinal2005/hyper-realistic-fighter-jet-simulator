@@ -9,7 +9,7 @@ import { Biomes, Bots, Clock, Controls, Field, Icon, SAFETY, Seg, Silhouette, SK
 
 type P = { ui: Ui; eng: Engine };
 const TABS = [["sortie", "Sortie"], ["hangar", "Hangar"], ["brief", "Briefing"]] as const;
-const VIEWS = ["Orbit", "Nose", "Top", "Exhaust"], SHOPS = ["Livery", "Accent & canopy", "Afterburner", "Loadout spec", "Callsign & tail"];
+const VIEWS = ["Orbit", "Nose", "Top", "Exhaust"], SHOPS = ["Livery", "Accent & glass", "Burner", "Loadout", "Callsign"];
 const rgb = (c: number[]) => `rgb(${c.map((v) => Math.round(Math.min(1, v) * 255)).join(" ")})`;
 const wx = (s: Settings) => (s.weather < 0 ? "Auto weather" : WEATHERS[s.weather].name), tod = (s: Settings) => (s.time < 0 ? "Auto clock" : TIMES[s.time].name);
 

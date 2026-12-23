@@ -2,19 +2,23 @@
 // own small memory: it keeps the newest finished world pass and, on every
 // refresh, resamples it for the current camera. It never waits for a worker, so
 // the frame rate does not depend on how long shading takes.
+import { ctx2d, type Cv } from "./art";
 import type { Layout, Share } from "./cpuCore";
 import { P } from "./env";
 import { clamp, wrapD, wrapPi } from "./math";
 import { Bump, CTX, F, FO, I, nativeAsync, STACK, weights, type Native } from "./native";
 
 /** Most polar texels one pass can bring, and display pixels one frame can have. */
-const TX = 2_300_000, PX = 4_000_000, RUNS = 24000, INK = 700_000, ICE = 40_000;
+const TX = 2_300_000, PX = 4_000_000, RUNS = 24000, INK = 700_000, ICE = 40_000, ART = 7 << 20;
 /** Inner resolution per level: full, two thirds, one half. */
 export const LEVEL = [1, 2 / 3, 1 / 2];
 interface Side { c: number; pol: number; idp: number; near: number; tdp: number; raw: number; flt: number; pitch: number; lay: Layout | null }
 
 export class Viewer {
-  private a: { out: number; runs: number; ink: number; low: number; row: number; gu: number; gv: number; gq: number; tmp: number; ice: number; stage: number; list: number }; private k = 1;
+  private a: { out: number; runs: number; ink: number; low: number; row: number; gu: number; gv: number; gq: number; tmp: number; ice: number; stage: number; list: number; art: number; wt: number }; private k = 1;
+  private tex = new Map<Cv, number>(); private texAt = 0; private to = { at: 0, w: 0, h: 0 };
+  /** Paints effects into the finished world, before it is stretched, frosted and framed by the cockpit. */
+  under: (() => void) | null = null;
   private front: Side; private back: Side; private gs = 0; private gw = 0; private gh = 0; private img: ImageData | null = null; private px: Uint8ClampedArray<ArrayBuffer> | null = null;
   private nr = 0;
   /** Rectangles that turn to frosted glass, in display pixels: left, top, right, bottom, corner radius. */
@@ -24,12 +28,14 @@ export class Viewer {
 
   static async create(plain = false, strips = 1): Promise<Viewer> {
     const b = new Bump(65536), stack = b.take(STACK), wtab = b.take(8192), side = (): Side => ({ c: b.take(CTX), pol: b.take(TX * 4 + 400000), idp: b.take(TX / 4 + 90000), near: b.take(TX / 4 + 90000), tdp: b.take(TX + 360000), raw: b.take(TX / 64 + 30000), flt: b.take(TX / 64 + 30000), pitch: 0, lay: null });
-    const s = [side(), side()], a = { out: b.take(PX * 4 + 256), runs: b.take(RUNS * 8), ink: b.take(INK * 4), low: b.take(PX * 2 + 256), row: b.take(4096 * 4 + 256), gu: b.take(70000 * 4), gv: b.take(70000 * 4), gq: b.take(1024 * 4), tmp: b.take(TX / 4 + 90000), ice: b.take(ICE * 16), stage: b.take(strips > 1 ? TX * 4 + 400000 : 64), list: b.take(4096) }, n = await nativeAsync(stack + STACK, Math.ceil((b.at + 65536) / 65536), plain); weights(n, wtab);
+    const s = [side(), side()], a = { out: b.take(PX * 4 + 256), runs: b.take(RUNS * 8), ink: b.take(INK * 4), low: b.take(PX * 2 + 256), row: b.take(4096 * 4 + 256), gu: b.take(70000 * 4), gv: b.take(70000 * 4), gq: b.take(1024 * 4), tmp: b.take(TX / 4 + 90000), ice: b.take(ICE * 16), stage: b.take(strips > 1 ? TX * 4 + 400000 : 64), list: b.take(4096), art: b.take(ART), wt: wtab }, n = await nativeAsync(stack + STACK, Math.ceil((b.at + 65536) / 65536), plain); weights(n, wtab);
     for (const q of s) for (const [k, v] of [[I.POL, q.pol], [I.IDP, q.near], [I.TDP, q.tdp], [I.FLT, q.flt], [I.GU, a.gu], [I.GV, a.gv], [I.GQ, a.gq], [I.WTAB, wtab]]) n.i32[(q.c >> 2) + k] = v;
     return new Viewer(n, s, a);
   }
   private constructor(readonly n: Native, s: Side[], a: Viewer["a"]) { this.front = s[0]; this.back = s[1]; this.a = a; }
 
+  /** Inner resolution of the picture as a share of the display's. */
+  get scale(): number { return this.k; }
   get ready(): boolean { return this.front.lay !== null; }
   /** Where the pass on screen was rendered from. */
   get lay(): Layout | null { return this.front.lay; }
@@ -65,11 +71,26 @@ export class Viewer {
     f32[fo + F.DX] = dx; f32[fo + F.DY] = dy; f32[fo + F.DZ] = dz; for (let i = 0; i < 9; i++) f32[fo + F.VB + i] = p[3 + i];
     f32[fo + F.VF] = p[P.FOC] * k; f32[fo + F.VW] = W * k; f32[fo + F.VH] = H * k; f32[fo + P.TM] = p[P.TM]; f32[fo + P.HH] = p[P.HH]; i32[(q.c >> 2) + I.OUT] = level ? this.a.low : this.a.out;
     const d = p[10] * l.pole; f32[fo + F.PXS] = d > 0.02 ? (W / 2 + (p[P.FOC] * p[4] * l.pole) / d) * k : -1e9; f32[fo + F.PYS] = d > 0.02 ? (H / 2 - (p[P.FOC] * p[7] * l.pole) / d) * k : -1e9;
-    ex.grid(q.c, gw, gh, gs, dx * dx + dy * dy + dz * dz > 1e-4 ? 1 : 0); ex.warp(q.c, gw, gh, gs, w, h, 0); if (level) ex.grow(this.a.low, w, h, this.a.out, W, H, this.a.row, level === 2 ? 1 : 0);
+    ex.grid(q.c, gw, gh, gs, dx * dx + dy * dy + dz * dz > 1e-4 ? 1 : 0); ex.warp(q.c, gw, gh, gs, w, h, 0); if (this.under) { this.to = { at: level ? this.a.low : this.a.out, w, h }; this.under(); } if (level) ex.grow(this.a.low, w, h, this.a.out, W, H, this.a.row, level === 2 ? 1 : 0);
     if (this.nr) ex.lay(this.a.out, this.a.runs, this.nr, this.a.ink);
     for (const g of this.glass) { const x0 = clamp(g[0] | 0, 0, W), y0 = clamp(g[1] | 0, 0, full), x1 = clamp(g[2] | 0, 0, W), y1 = clamp(g[3] | 0, 0, full); if (((x1 - x0) / 16 + 2) * ((y1 - y0) / 16 + 2) < ICE) ex.frost(this.a.out, W, x0, y0, x1, y1, this.a.ice, Math.min(g[4], (x1 - x0) >> 1, (y1 - y0) >> 1)); }
     if (!this.img || this.img.width !== W || this.img.height !== full) { this.px = new Uint8ClampedArray(mem.buffer as ArrayBuffer, this.a.out, W * full * 4); this.img = new ImageData(this.px, W, full); }
     return this.img;
+  }
+  /** Copies a texture into our memory ahead of its first use, so no frame has to wait for it. */
+  load(img: Cv): number {
+    const W = img.width, H = img.height, n = W * H * 4; if (this.texAt + n > ART) { this.tex.clear(); this.texAt = 0; if (n > ART) return -1; }
+    const at = this.a.art + this.texAt; this.texAt += (n + 63) & ~63; this.tex.set(img, at);
+    const s = ctx2d(img).getImageData(0, 0, W, H).data, o = this.n.u8; for (let i = 0; i < n; i += 4) { const q = s[i + 3]; for (let j = 0; j < 3; j++) o[at + i + j] = Math.round((s[i + j] * q) / 255); o[at + i + 3] = q; }
+    return at;
+  }
+  /**
+   * Draws `img` (or its square cell of `cell` texels at sx, sy) under the canvas matrix a b c d e f, in display
+   * pixels, tinted. Same result as drawImage with a tinted copy, at the inner resolution and many times faster.
+   */
+  sprite(img: Cv, a: number, b: number, c: number, d: number, e: number, f: number, R: number, G: number, B: number, alpha: number, add: boolean, cell = 0, sx = 0, sy = 0): void {
+    const at = this.tex.get(img) ?? this.load(img), W = img.width, H = img.height, k = this.k, t = this.to; if (at < 0) return;
+    this.n.ex.blit(t.at, t.w, t.h, at + (sy * W + sx) * 4, W, cell || W, cell || H, this.a.wt, a * k, b * k, c * k, d * k, e * k, f * k, R, G, B, Math.min(256, alpha * 256), (add ? 1 : 0) | (cell ? 2 : 0));
   }
   /**
    * Bakes a painted W x H foreground (straight alpha) into the picture. Below row

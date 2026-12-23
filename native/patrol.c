@@ -352,18 +352,20 @@ static int land(Ctx* c, float sA, float cA, int r0, int rT, f4 haze, int* mirror
     if (absf(y - lastY) > 35) { lastY = y; const float bh = clampf(y * (1 / 300.f), 0, 12.99f); const int bi = (int)bh; fg4 = fog[bi] + (fog[bi + 1] - fog[bi]) * sp(bh - bi); }
     // material is read a little off to the side, by the last relief value, so forest edges come out ragged instead of square
     const f4 a = texA(aL, sh, mk, au, av); const int off = (int)(jit * 2600.f), mi = TU8(((au + off) >> 19) & mk, ((av - off) >> 19) & mk, sh), mt = mL[mi]; const float D = d * secr[r];
-    float dl = 1; const float still = mt > 215 ? minf(1, (mt - 215) * (1 / 34.f)) : 0;
+    float dl = 1, mv = 0; const float still = mt > 215 ? minf(1, (mt - 215) * (1 / 34.f)) : 0;
     if (still > 0) jit = 0;
     else if (D < 24000) {
       // relief octaves at 19, 4.8, 1.2 and 0.3 m
       const int q = (int)(y * 76546.f), dr = fg >> 4, foot = log2i(maxf(d * iUS, minf(dd, d * 0.05f) * 0.5f) * iT * 7.2f); const u32 ru = tu * 5 + (dr == 0 ? q : dr == 1 ? -q : 0), rv = tv * 5 + (dr == 2 ? q : dr == 3 ? -q : 0); const u8 *P1 = mt < 58 ? dS : dR, *P2 = mt < 58 ? dS : mt < 165 ? dR : dC;
-      if (D < 9000) { jit = relief(P1, ru, rv, foot); dl += jit * (1 - D * 1.1111e-4f) * 0.0104f; } else jit = 0;
-      if (D < 3600) dl += relief(P2, ru << 2, rv << 2, foot + 2) * (1 - D * 0.000277f) * 0.011f;
-      else if (D > 5000) dl += relief(P1, ru >> 2, rv >> 2, foot - 2) * (D < 9000 ? (D - 5000) * 2.5e-4f : (24000 - D) * 6.66e-5f) * 0.0088f;
-      if (D < 700) dl += relief(P2, ru * 15, rv * 15, foot + 4) * (1 - D * 0.001428f) * 0.0085f;
+      if (D < 9000) { jit = relief(P1, ru, rv, foot); dl += jit * (1 - D * 1.1111e-4f) * 0.0124f; mv = relief(P1, ru >> 3, rv >> 3, foot - 3) * (0.0078f * (1 - D * 1.1111e-4f)); } else jit = 0;
+      if (D < 3600) dl += relief(P2, ru << 2, rv << 2, foot + 2) * (1 - D * 0.000277f) * 0.0136f;
+      else if (D > 5000) dl += relief(P1, ru >> 2, rv >> 2, foot - 2) * (D < 9000 ? (D - 5000) * 2.5e-4f : (24000 - D) * 6.66e-5f) * 0.0106f;
+      if (D < 700) dl += relief(P2, ru * 15, rv * 15, foot + 4) * (1 - D * 0.001428f) * 0.0112f;
       if (dl < 0.1f) dl = 0.1f;
     }
-    f4 C = a * a * sp(1 / 65025.f) * (L4 * sp(a[3] * (1 / SUNK) * dl) + K4 * sp(0.4f + 0.6f * dl));
+    // sunlit ground lights the slopes that face away from the sun, warmly; the same relief carves both kinds of light
+    const float sl = a[3] * (1 / SUNK), bo = maxf(0, 1 - sl) * 0.14f; const f4 warm = { 1.12f, 0.94f, 0.72f, 0 }, hue = { 1 + mv * 0.15f, 1 + mv * 0.045f, 1 - mv * 0.13f, 0 };
+    f4 C = a * a * hue * sp(1 / 65025.f) * (L4 * sp(sl * dl) + (K4 + L4 * warm * sp(bo)) * sp(0.18f + 0.82f * dl));
     if (emOn) {
       const float e = eL[mi] * 0.00392157f;
       if (e > 0) C += mt > 80 && !(still > 0) ? (f4){ e * 1.15f, e * e * 0.42f, e * e * e * 0.1f, 0 } * sp(lavaK) : (f4){ e, e * 0.62f, e * 0.27f, 0 } * sp(emK);
@@ -473,7 +475,7 @@ static void compose(Ctx* c, float sA, float cA, int r0, int r1, int rT, int* pol
     const int i = q / CS, qe = mini(r1, i * CS + CS - 1), o = i - rl0; const float f = (q - i * CS) * iCS;
     const f4 ds = (SK[o + 1] - SK[o]) * sp(iCS), dc = (CT[o + 1] - CT[o]) * sp(iCS), dg = (BL[o + 1] - BL[o]) * sp(iCS); f4 S = SK[o] + (SK[o + 1] - SK[o]) * sp(f), C = CT[o] + (CT[o + 1] - CT[o]) * sp(f), G = BL[o] + (BL[o + 1] - BL[o]) * sp(f);
     if (BN) { const int b = bo + mini(NBY - 1, (int)(q * kb)); const float T = C[3]; f4 B = (q >= rT ? S : col[q]) * sp(T) + C; B = min4(max4(B - sp(1.02f), sp(0)), sp(7)); B[3] = q >= rT ? T : 0; BN[b] += B; BC[b] += 1; }
-    if (CT[o][3] > 0.997f && CT[o + 1][3] > 0.997f) { for (; q <= qe; q++, S += ds, G += dg) pol[q] = tone(T8, (q >= rT ? S : col[q]) + G, DZ[q & 7]); continue; }
+    if (CT[o][3] > 0.997f && CT[o + 1][3] > 0.997f) { C[3] = 0; f4 d0 = dc; d0[3] = 0; for (; q <= qe; q++, S += ds, C += d0, G += dg) pol[q] = tone(T8, (q >= rT ? S + C : col[q]) + G, DZ[q & 7]); continue; } // clear air: aurora and Milky Way still shine behind it
     float z = CZ[o * 2] + (CZ[o * 2 + 2] - CZ[o * 2]) * f, k0 = CZ[o * 2 + 1] + (CZ[o * 2 + 3] - CZ[o * 2 + 1]) * f; const float dz = (CZ[o * 2 + 2] - CZ[o * 2]) * iCS, dk = (CZ[o * 2 + 3] - CZ[o * 2 + 1]) * iCS;
     for (; q <= qe; q++, S += ds, C += dc, G += dg, z += dz, k0 += dk) {
       f4 B = q >= rT ? S : col[q]; const float T = C[3], op = 1 - T;
@@ -498,7 +500,7 @@ static void compose(Ctx* c, float sA, float cA, int r0, int r1, int rT, int* pol
           }
           B = B * sp(1 - (1 - T2) * w) + C * sp(br);
         }
-      }
+      } else if (q >= rT) B = B * sp(T) + C;
       pol[q] = tone(T8, B + G, DZ[q & 7]);
     }
   }
@@ -575,12 +577,12 @@ X(cells)(Ctx* c, int a, int b) {
         if (!full) gu = gu > GNJ - 1.01f ? (gu > (GNA + GNJ) * 0.5f ? 0 : GNJ - 1.01f) : gu;
         const int iu = (int)gu; k0 = (int)gv; fu = gu - iu; fv = gv - k0; i0 = iu * GNR; i1 = (full && iu + 1 >= GNA ? 0 : iu + 1) * GNR;
         if (it == 2) break;
-        q = (GZ[i0 + k0] * (1 - fv) + GZ[i0 + k0 + 1] * fv) * (1 - fu) + (GZ[i1 + k0] * (1 - fv) + GZ[i1 + k0 + 1] * fv) * fu;
+        q = (absf(GZ[i0 + k0]) * (1 - fv) + absf(GZ[i0 + k0 + 1]) * fv) * (1 - fu) + (absf(GZ[i1 + k0]) * (1 - fv) + absf(GZ[i1 + k0 + 1]) * fv) * fu;
         const float f = maxf(0.05f, 1 + df * q), l = dl * q, t = l / f; da2 = absf(t) < 0.5f ? t * (1 - t * t * 0.3333f) : atan22(l, f); hh = sqrf(f * f + l * l); s1 = (s + gy * q) / hh;
       }
       const f4 t0 = G[i0 + k0] + (G[i0 + k0 + 1] - G[i0 + k0]) * sp(fv), t1 = G[i1 + k0] + (G[i1 + k0 + 1] - G[i1 + k0]) * sp(fv), C = t0 + (t1 - t0) * sp(fu);
-      const float za = GZ[i0 + k0], zb = GZ[i0 + k0 + 1], zc = GZ[i1 + k0], zd = GZ[i1 + k0 + 1], hiZ = maxf(maxf(za, zb), maxf(zc, zd)), loZ = minf(minf(za, zb), minf(zc, zd)), rel = (hiZ - loZ) / (hiZ + 1e-9f) * 5;
-      CLD[o] = C * gex; CLZ[o * 2] = (1 - C[3]) * q * hh; CLZ[o * 2 + 1] = 1 / (1 + rel * rel);
+      const float ga = GZ[i0 + k0], gb = GZ[i0 + k0 + 1], gc = GZ[i1 + k0], gd = GZ[i1 + k0 + 1], own = ((ga > 0 ? 1 - fv : 0) + (gb > 0 ? fv : 0)) * (1 - fu) + ((gc > 0 ? 1 - fv : 0) + (gd > 0 ? fv : 0)) * fu, za = absf(ga), zb = absf(gb), zc = absf(gc), zd = absf(gd), hiZ = maxf(maxf(za, zb), maxf(zc, zd)), loZ = minf(minf(za, zb), minf(zc, zd)), rel = (hiZ - loZ) / (hiZ + 1e-9f) * 5;
+      CLD[o] = C * gex; CLZ[o * 2] = (1 - C[3]) * q * hh; CLZ[o * 2 + 1] = own * own / (1 + rel * rel);
     }
   }
 }
@@ -655,6 +657,8 @@ X(grid)(Ctx* c, int gw, int gh, int gs, int moved) {
   float *U = PTR(float, I_GU), *V = PTR(float, I_GV), *Q = PTR(float, I_GQ); const float *p = c->F, *B = p + F_VB, f = p[F_VF], hw = p[F_VW] * 0.5f, hh = p[F_VH] * 0.5f, a0 = p[F_AZ0], uS = p[F_US], vS = p[F_VS], rB = c->I[I_RB], shim = p[105], tm = p[TM];
   const float* D = PTR(float, I_IDP); const int DS = c->I[I_DS], nC = c->I[I_NC], stride = c->I[I_STRIDE], pole = c->I[I_POLE]; const float nQ = ((nC + 3) >> 2) - 1.01f, nV = DS - 2.01f;
   const f4 uo = sp(a0 * uS - p[F_C0]), mU = sp(nC - 1.02f), mV = sp(stride - 2.02f), us = sp(uS), vs = sp(vS), vo = sp(2 * vS - rB), dX = sp(p[F_DX]), dY = sp(p[F_DY]), dZ = sp(p[F_DZ]), one = sp(1), zero = sp(0);
+  // nothing may move further than about half a radian: beyond that the correction overshoots and starts to oscillate
+  const f4 qmax = sp(0.5f / (sqrf(p[F_DX] * p[F_DX] + p[F_DY] * p[F_DY] + p[F_DZ] * p[F_DZ]) + 0.01f));
   for (int j = 0; j < gh; j++) {
     const float vy = hh - (j * 8 + 0.5f); const f4 X0 = sp(B[6] * f + B[3] * vy), Y0 = sp(B[7] * f + B[4] * vy), Z0 = sp(B[8] * f + B[5] * vy);
     for (int i = 0; i < gw; i += 4) {
@@ -666,7 +670,8 @@ X(grid)(Ctx* c, int gw, int gh, int gs, int moved) {
           if (it == 2) break;
           f4 u = (az + da) * us + uo; if (pole) { u = SEL(u < zero, u + sp(nC), u); u = SEL(u >= sp(nC), u - sp(nC), u); }
           const f4 gu = lim4(u * sp(0.25f), zero, sp(nQ)), gv = lim4((vmap4(s1) * vs + vo) * sp(0.25f), zero, sp(nV));
-          for (int k = 0; k < 4; k++) { const int m = (int)gu[k], n = (int)gv[k]; const float fu = gu[k] - m, fv = gv[k] - n, *A = D + m * DS + n, *C = A + DS; q[k] = (A[0] * (1 - fv) + A[1] * fv) * (1 - fu) + (C[0] * (1 - fv) + C[1] * fv) * fu; }
+          const f4 was = q; for (int k = 0; k < 4; k++) { const int m = (int)gu[k], n = (int)gv[k]; const float fu = gu[k] - m, fv = gv[k] - n, *A = D + m * DS + n, *C = A + DS; q[k] = (A[0] * (1 - fv) + A[1] * fv) * (1 - fu) + (C[0] * (1 - fv) + C[1] * fv) * fu; }
+          q = min4(q, qmax); if (it) q = was + (q - was) * sp(0.7f);
         }
         *(f4*)(Q + i) = q; az = wrap4(az + da);
       }
@@ -743,8 +748,15 @@ X(warp)(Ctx* c, int gw, int gh, int gs, int W, int H, int moved) {
     if (pole) {
       a += nC; b += nC; e += nC; d += nC; if (b - a > hC) b -= nC; else if (a - b > hC) b += nC; if (e - a > hC) e -= nC; else if (a - e > hC) e += nC; if (d - a > hC) d -= nC; else if (a - d > hC) d += nC;
       const float lo = minf(minf(a, b), minf(e, d)); if (lo < 0) { a += nC; b += nC; e += nC; d += nC; }
-      if (pxs > xb - 12 && pxs < xe + 12 && pys > yb - 12 && pys < ye + 12) { // the azimuths all meet here: nearest ring, single colour
-        const int k = pol[(int)clampf(va, 0, stride - 2) * pitch]; for (int y = yb; y < ye; y++) for (int x = xb; x < xe; x++) out[y * W + x] = k | 0xff000000; continue;
+      if (pxs > xb - 12 && pxs < xe + 12 && pys > yb - 12 && pys < ye + 12) { // the azimuths all meet here: too curved for a mesh cell, so every pixel is looked up on its own
+        const float *B = p + F_VB, *iD = PTR(float, I_IDP), f = p[F_VF], hw = p[F_VW] * 0.5f, hh = p[F_VH] * 0.5f, a0 = p[F_AZ0], uS = p[F_US], vS = p[F_VS], rB = c->I[I_RB], sg = pole;
+        // height of the ground (or cloud) at the pole, read a few rows away from it, gives the parallax
+        const int far = clampf(pole < 0 ? 14 : stride - 16, 0, stride - 2); const float vm = (far + rB) / vS - 2, sl = absf(vm) > 1 ? 1 / maxf(0.0005f, 2 - absf(vm)) : absf(vm), hp = maxf(4, sl / (iD[far >> 2] + 1e-6f)), hn = maxf(3, hp - sg * p[F_DY]);
+        for (int y = yb; y < ye; y++) for (int x = xb; x < xe; x++) {
+          const float X = x + 0.5f - hw, Y = hh - (y + 0.5f), dx = B[6] * f + B[0] * X + B[3] * Y, dy = B[7] * f + B[1] * X + B[4] * Y, dz = B[8] * f + B[2] * X + B[5] * Y, t = hn / maxf(1e-3f, sg * dy), wx = dx * t + p[F_DX], wz = dz * t + p[F_DZ], s = hp / sqrf(wx * wx + wz * wz + 1e-3f), v = clampf((sg * (s > 1 ? 2 - 1 / s : s) + 2) * vS - rB, 0, stride - 2.02f);
+          float u = atan22(wx, -wz) * uS - p[F_C0] + nC * 2; int iu = (int)u, fu = (int)((u - iu) * 16); while (iu >= nC) iu -= nC; const int iv = (int)v; const int* P = pol + iv * pitch + iu; out[y * W + x] = bil(P, P + pitch, (int)((v - iv) * 16), fu);
+        }
+        (void)a0; continue;
       }
     }
 #define FX(x) (int)((x) * 65536.f)
@@ -909,16 +921,17 @@ X(skyblocks)(Ctx* c, int jb, int lo, int hi) {
     }
   }
 }
-/** Spreads cloud depth two cells into clear sky, so cloud edges move with their cloud, then softens distant cells the ray grid cannot resolve. */
+/** Lets cloud depth fade out into the clear sky on all sides, so nothing tears when the picture is corrected for parallax, then softens distant cells the ray grid cannot resolve. */
 X(skydilate)(Ctx* c, int a, int b, int lo, int hi) {
   const int NR = c->I[I_GNR], nj = c->I[I_GNJ]; f4 *G = PTR(f4, I_GC), *T = PTR(f4, I_TMPC); float* Z = PTR(float, I_GZ);
   a = maxi(1, a); b = mini(b, nj - 1); lo = maxi(1, lo); hi = mini(hi, NR - 1);
-  for (int pass = 0; pass < 2; pass++) for (int j = a; j < b; j++) { float* z = Z + j * NR; const f4* g = G + j * NR; for (int r = lo; r < hi; r++) if (z[r] < 1.01e-5f && g[r][3] > 0.9f) { const float m = maxf(maxf(z[r - 1], z[r + 1]), maxf(z[r - NR], z[r + NR])); if (m > z[r]) z[r] = m; } }
+  for (int j = a; j < b; j++) { float* z = Z + j * NR; const f4* g = G + j * NR; for (int r = lo; r < hi; r++) if (g[r][3] > 0.965f) { const float m = maxf(absf(z[r - 1]), absf(z[r - NR])) * 0.965f; if (m > absf(z[r])) z[r] = -m; } } // borrowed depth is negative: it moves the picture but carries no cloud texture
+  for (int j = b - 1; j >= a; j--) { float* z = Z + j * NR; const f4* g = G + j * NR; for (int r = hi - 1; r >= lo; r--) if (g[r][3] > 0.965f) { const float m = maxf(absf(z[r + 1]), absf(z[r + NR])) * 0.965f; if (m > absf(z[r])) z[r] = -m; } }
   // T holds the untouched previous column while this one is filtered in place
   for (int r = 0; r < NR; r++) T[r] = G[(a - 1) * NR + r];
   for (int j = a; j < b; j++) {
     f4 *g = G + j * NR, up = g[lo - 1]; const float* z = Z + j * NR;
-    for (int r = lo; r < hi; r++) { const f4 m = g[r], s = (up + g[r + 1] + T[r] + g[r + NR]) * sp(0.25f); const float w = clampf(0.62f - z[r] * 2600, 0.12f, 0.5f); g[r] = m + (s - m) * sp(w); up = m; T[r] = m; }
+    for (int r = lo; r < hi; r++) { const f4 m = g[r], s = (up + g[r + 1] + T[r] + g[r + NR]) * sp(0.25f); const float w = clampf(0.62f - absf(z[r]) * 2600, 0.12f, 0.5f); g[r] = m + (s - m) * sp(w); up = m; T[r] = m; }
   }
 }
 /** Clouds as the sea sees them: 128 azimuths x RN elevations. */
@@ -970,6 +983,47 @@ X(frost)(int* out, int W, int x0, int y0, int x1, int y1, f4* T, int rad) {
 /** Lays runs of premultiplied pixels over a picture: n runs of [offset, length], pixels back to back. */
 X(lay)(int* out, const int* runs, int n, const int* px) {
   for (int i = 0; i < n; i++) { int* o = out + runs[i * 2]; for (int k = 0, e = runs[i * 2 + 1]; k < e; k++, px++) { const int s = *px, t = 256 - ((u32)s >> 24); o[k] = t <= 1 ? s : (s + ((((o[k] & M) * t) >> 8) & M) + ((((o[k] & 0xff00) * t) >> 8) & 0xff00)) | 0xff000000; } }
+}
+
+// ── effects: smoke, fire, glows, vapour and ground decals, painted straight into the picture ──
+/**
+ * One tinted sprite under the canvas-style matrix [a b c d e f] (texture to screen), over (or, flag 1, added to) W x H
+ * pixels. Texels are premultiplied; r g b are 0..255, al 0..256. Flag 2: nothing lives outside the inscribed circle.
+ */
+X(blit)(int* out, int W, int H, const int* tex, int pitch, int tw, int th, const s8* WT, float a, float b, float c, float d, float e, float f, int r, int g, int bl, int al, int flags) {
+  const float det = a * d - b * c; if (absf(det) < 1e-7f || al < 1) return; const float q = 1 / det, ux = d * q, uy = -c * q, vx = -b * q, vy = a * q;
+  const float cx = a * tw * 0.5f + c * th * 0.5f + e, cy = b * tw * 0.5f + d * th * 0.5f + f, ex = (absf(a) * tw + absf(c) * th) * 0.5f, ey = (absf(b) * tw + absf(d) * th) * 0.5f;
+  if (cx + ex < 0 || cy + ey < 0 || cx - ex > W || cy - ey > H) return;
+  const int y0 = (int)maxf(0, cy - ey), y1 = (int)minf(H, cy + ey + 1), add = flags & 1; const float um = tw - 1.02f, vm = th - 1.02f, x0 = maxf(0, cx - ex), x1 = minf(W, cx + ex + 1);
+  const int mr = r * al / 255, mg = g * al / 255, mb = bl * al / 255;
+#ifdef __wasm_simd128__
+  const v128_t mul = wasm_i16x8_make(mr, mg, mb, al, mr, mg, mb, al), full = wasm_i32x4_splat(0xff000000), k256 = wasm_i16x8_splat(256);
+#endif
+  for (int y = y0; y < y1; y++) {
+    const float Y = y + 0.5f - f, u0 = ux * (0.5f - e) + uy * Y - 0.5f, v0 = vx * (0.5f - e) + vy * Y - 0.5f; float lo = x0, hi = x1;
+    // the stretch of this row that lies on the sprite
+#define SPAN(o, s, m) if (absf(s) > 1e-7f) { const float i_ = 1 / (s), p_ = (0.f - (o)) * i_, q_ = ((m) - (o)) * i_; lo = maxf(lo, minf(p_, q_)); hi = minf(hi, maxf(p_, q_)); } else if ((o) < 0 || (o) > (m)) continue;
+    SPAN(u0, ux, um) SPAN(v0, vx, vm)
+    if (flags & 2) { const float t = (y + 0.5f - cy) / ey, h = 1 - t * t; if (h <= 0) continue; const float w = ex * sqrf(h); lo = maxf(lo, cx - w); hi = minf(hi, cx + w); }
+    int x = (int)lo, n = (int)hi; if (x < lo) x++; if (n > W) n = W; if (x >= n) continue;
+    const int du = (int)(ux * 65536.f), dv = (int)(vx * 65536.f), uM = (int)(um * 65536.f), vM = (int)(vm * 65536.f); int u = (int)((u0 + ux * x) * 65536.f), v = (int)((v0 + vx * x) * 65536.f); int* o = out + y * W;
+#ifdef __wasm_simd128__
+#define TEX(m, u, v) { const int uu = maxi(0, mini(uM, u)), vv = maxi(0, mini(vM, v)); PICK(m, tex + (vv >> 16) * pitch + (uu >> 16), (((uu >> 8) & 240) | ((vv >> 12) & 15)) << 5) }
+    for (; x + 2 <= n; x += 2, u += 2 * du, v += 2 * dv) {
+      v128_t m0, m1; TEX(m0, u, v) TEX(m1, u + du, v + dv) const v128_t s = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_shr(JOIN(m0, m1), 8), mul), 8);
+      if (!wasm_v128_any_true(s)) continue;
+      const v128_t D = wasm_u16x8_load8x8(o + x); v128_t R;
+      if (add) R = wasm_i16x8_add(D, s); else { const v128_t A = wasm_i16x8_shuffle(s, s, 3, 3, 3, 3, 7, 7, 7, 7); R = wasm_i16x8_add(s, wasm_u16x8_shr(wasm_i16x8_mul(D, wasm_i16x8_sub(k256, wasm_i16x8_add(A, wasm_u16x8_shr(A, 7)))), 8)); }
+      wasm_v128_store64_lane(o + x, wasm_v128_or(wasm_u8x16_narrow_i16x8(R, R), full), 0);
+    }
+#endif
+    for (; x < n; x++, u += du, v += dv) {
+      const int uu = maxi(0, mini(uM, u)), vv = maxi(0, mini(vM, v)), *P = tex + (vv >> 16) * pitch + (uu >> 16), fu = (uu >> 12) & 15, fv = (vv >> 12) & 15, w3 = fu * fv, w1 = (fu << 4) - w3, w2 = (fv << 4) - w3, w0 = 256 - w1 - w2 - w3, p0 = P[0], p1 = P[1], p2 = P[pitch], p3 = P[pitch + 1];
+#define CH1(s) ((((p0 >> s) & 255) * w0 + ((p1 >> s) & 255) * w1 + ((p2 >> s) & 255) * w2 + ((p3 >> s) & 255) * w3) >> 8)
+      const int A = (CH1(24) * al) >> 8, k = add ? 256 : 256 - A - (A >> 7), D = o[x];
+      o[x] = 0xff000000 | mini(255, ((CH1(0) * mr) >> 8) + (((D & 255) * k) >> 8)) | (mini(255, ((CH1(8) * mg) >> 8) + ((((D >> 8) & 255) * k) >> 8)) << 8) | (mini(255, ((CH1(16) * mb) >> 8) + ((((D >> 16) & 255) * k) >> 8)) << 16);
+    }
+  }
 }
 
 // ── aircraft, missiles and wreckage ──────────────────────────────────────────

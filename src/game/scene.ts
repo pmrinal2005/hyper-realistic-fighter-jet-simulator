@@ -8,11 +8,14 @@ import { F, fireRamp, LS, MAXL, MAXP, MAXR, MAXS, PS, PT, RS, SS, TL } from "./f
 import { BURNERS, JETS } from "./hangar";
 import { clamp, mulberry, qrot, smooth, wrapD } from "./math";
 import type { Painter, Sprite } from "./painter";
+import type { Viewer } from "./viewer";
 import { Proj } from "./proj";
 import { BS, DS, FS, KIND, MF, MJ, MS, NB, ND, NF, NM, ST, type Sim } from "./sim";
 
 const BK = 190, MAXI = 3400;
-const K = { PART: 0, JET: 1, PLUME: 2, TRAIL: 3, RING: 4, FLARE: 5, CONE: 6, SHEET: 7, MOTOR: 8, NAV: 9, SEAT: 10 } as const;
+const K = { PART: 0, JET: 1, PLUME: 2, TRAIL: 3, RING: 4, FLARE: 5, CONE: 6, SHEET: 7, MOTOR: 8, NAV: 9, SEAT: 10, NONE: 11 } as const;
+/** Fields of a particle record; cells of the smoke occlusion grid. */
+const RC = 9, GX = 40, GY = 24;
 const q8 = (x: number) => TONE[x <= 0 ? 0 : x >= 15.9 ? 4095 : (Math.sqrt(x) * 1024) | 0];
 
 export interface Bolt { seg: Float32Array; n: number; t: number; amp: number }
@@ -42,20 +45,36 @@ export class Scene {
   private fs = 0;
   private col = [0, 0, 0];
   private v = new Float64Array(12);
-  private ramp: Cv[] = [];
+  private ramp: [number, number, number][] = [];
   private tone: [number, number, number] = [255, 255, 255]; private vapour = new Tint(this.art.ribbon);
   private drops = new Float32Array(300 * 3);
   private beads = new Float32Array(44 * 4);
   private op = "";
+  /** Set while effects go into the software renderer's picture instead of onto the canvas. */
+  private ink: Viewer | null = null; private split = false;
+  /** What has to wait for the canvas: kind, index, and how much of it the smoke in front lets through. */
+  private late: { k: number; r: number; T: number; x: number; y: number }[] = [];
 
   constructor(private c: CanvasRenderingContext2D) {
     const r = mulberry(5), o = [0, 0, 0, 0];
     for (let i = 0; i < this.drops.length; i++) this.drops[i] = r();
     for (let i = 0; i < 44; i++) { this.beads[i * 4] = r(); this.beads[i * 4 + 1] = r(); this.beads[i * 4 + 2] = r() ** 2; this.beads[i * 4 + 3] = r(); }
-    for (let i = 0; i < 12; i++) { fireRamp((i + 0.5) / 12, o); const h = 1 - (i + 0.5) / 12; o[1] = o[1] * (0.42 + 0.58 * h * h) + 0.01; this.ramp.push(this.fire.get(q8(o[0]), q8(o[1]), q8(o[2]))); }
+    for (let i = 0; i < 12; i++) { fireRamp((i + 0.5) / 12, o); const h = 1 - (i + 0.5) / 12; o[1] = o[1] * (0.42 + 0.58 * h * h) + 0.01; this.ramp.push([q8(o[0]), q8(o[1]), q8(o[2])]); }
   }
 
-  private mode(op: GlobalCompositeOperation): void { if (this.op !== op) { this.op = op; this.c.globalCompositeOperation = op; } }
+  private mode(op: GlobalCompositeOperation): void { if (this.op !== op) { this.op = op; if (!this.ink) this.c.globalCompositeOperation = op; } }
+  /** One textured sprite under a canvas matrix, wherever effects currently go. */
+  private stamp(img: Cv | Tint, col: ArrayLike<number> | null, a: number, b: number, c: number, d: number, e: number, f: number, alpha: number): void {
+    const base = img instanceof Tint ? img.base : img;
+    if (this.ink) { this.ink.sprite(base, a, b, c, d, e, f, col ? col[0] : 255, col ? col[1] : 255, col ? col[2] : 255, alpha, this.op === "lighter"); return; }
+    this.c.setTransform(a, b, c, d, e, f); this.c.globalAlpha = alpha > 1 ? 1 : alpha; this.c.drawImage(img instanceof Tint ? img.get(col![0], col![1], col![2]) : img, 0, 0);
+  }
+  /** One cell of a smoke or fire sheet, centred on x, y. */
+  private billow(img: Tint, col: ArrayLike<number>, k: number, x: number, y: number, r: number, alpha: number, flip: boolean): void {
+    const sx = (k & 3) * PUFF, sy = (k >> 2) * PUFF, s = (r * 2) / PUFF;
+    if (this.ink) { this.ink.sprite(img.base, flip ? -s : s, 0, 0, s, flip ? x + r : x - r, y - r, col[0], col[1], col[2], alpha, this.op === "lighter", PUFF, sx, sy); return; }
+    const c = this.c; c.globalAlpha = alpha > 1 ? 1 : alpha; c.setTransform(flip ? -1 : 1, 0, 0, 1, flip ? x * 2 : 0, 0); c.drawImage(img.get(col[0], col[1], col[2]), sx, sy, PUFF, PUFF, x - r, y - r, r * 2, r * 2);
+  }
 
   /** 0..1 visibility of a sprite against terrain and cloud. */
   private occ(size: number): number {
@@ -87,8 +106,8 @@ export class Scene {
   }
 
   /** Affine texture on the plane through (x,y,z) with half-extent vectors a and b (stored in v[0..5]). */
-  private quad(img: Cv, x: number, y: number, z: number, alpha: number): void {
-    const q = this.proj, v = this.v, c = this.c, w = img.width, h = img.height;
+  private quad(img: Cv | Tint, x: number, y: number, z: number, alpha: number, col: ArrayLike<number> | null = null): void {
+    const q = this.proj, v = this.v, base = img instanceof Tint ? img.base : img, w = base.width, h = base.height;
     if (alpha < 0.01 || !q.pt(x + v[0], y + v[1], z + v[2])) return;
     const ax = q.sx, ay = q.sy;
     if (!q.pt(x + v[3], y + v[4], z + v[5])) return;
@@ -96,34 +115,63 @@ export class Scene {
     if (!q.pt(x, y, z)) return;
     const ux = ax - q.sx, uy = ay - q.sy, vx = bx - q.sx, vy = by - q.sy;
     if (Math.abs(ux) + Math.abs(uy) + Math.abs(vx) + Math.abs(vy) > 5200) return;
-    c.setTransform((ux * 2) / w, (uy * 2) / w, (vx * 2) / h, (vy * 2) / h, q.sx - ux - vx, q.sy - uy - vy);
-    c.globalAlpha = alpha > 1 ? 1 : alpha;
-    c.drawImage(img, 0, 0);
+    this.stamp(img, col, (ux * 2) / w, (uy * 2) / w, (vx * 2) / h, (vy * 2) / h, q.sx - ux - vx, q.sy - uy - vy, alpha);
   }
-  private spot(img: Cv, x: number, y: number, r: number, a: number): void {
-    if (a < 0.006) return;
-    this.c.setTransform(1, 0, 0, 1, 0, 0); this.c.globalAlpha = a > 1 ? 1 : a;
-    this.c.drawImage(img, x - r, y - r, r * 2, r * 2);
+  private spot(img: Cv | Tint, x: number, y: number, r: number, a: number, R = 255, G = 255, B = 255): void {
+    if (a < 0.006) return; const s = (r * 2) / (img instanceof Tint ? img.base : img).width, c = this.tc; c[0] = R; c[1] = G; c[2] = B;
+    this.stamp(img, c, s, 0, 0, s, x - r, y - r, a);
   }
+  private tc = [255, 255, 255];
 
-  draw(S: SceneIn): void {
-    const c = this.c, { sim, p, env } = S, fx = sim.fx, q = this.proj;
-    this.S = S; this.op = ""; this.area = 0;
-    q.set(p, S.VW, S.VH);
-    c.save();
-    c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(0, 0, S.VW, S.VH); for (const h of S.holes) c.rect(h[0], h[1], h[2] - h[0], h[3] - h[1]); c.clip("evenodd");
-    c.imageSmoothingEnabled = true;
-    // light and haze for this frame
+  /** Hands every texture to the software renderer up front. */
+  preload(v: Viewer): void { const a = this.art; for (const t of [a.smoke, a.fire, a.glow, a.ribbon, a.glint, a.shell, a.foam, a.disc, a.crater, a.ember, a.trench, a.sheet, a.wake]) v.load(t); for (let i = 0; i < BURNERS.length; i++) v.load(a.flame(i)); for (let j = 0; j < JETS.length; j++) { v.load(a.shadow(j, false)); v.load(a.shadow(j, true)); } }
+  /** Projection, light and haze of this frame. */
+  private ready(S: SceneIn): void {
+    const { p, env } = S; this.S = S; this.op = ""; this.area = 0; this.proj.set(p, S.VW, S.VH);
     const y = p[1];
     this.fs = p[P.FM] * Math.exp(-y / 1700) + p[P.MI] * Math.exp(-y / p[P.MH]) + 9e-6 * Math.exp(-y / 8000);
     if (env.sky) { skySample(env.sky.lut, Math.atan2(p[9], -p[11]) - p[P.SZ], 0.02, this.fc); for (let k = 0; k < 3; k++) this.fc[k] *= p[P.EX] * p[P.FG + k]; }
     for (let k = 0; k < 3; k++) this.lr[k] = p[P.LC + k] * 0.52 * (1 - p[P.OC] * 0.8) + p[P.AM + k] * 0.8;
-    const wc = this.lit(0.93, 0.95, 1, 0, 1); this.tone = [wc[0], wc[1], wc[2]];
+    const wc = this.lit(0.93, 0.95, 1, 0, 1); this.tone = [wc[0], wc[1], wc[2]]; this.side = p[P.LD] * p[3] + p[P.LD + 1] * p[4] + p[P.LD + 2] * p[5];
+  }
+  /** Which side of the screen the light comes from, -1 left .. 1 right. */
+  private side = 0;
+  /**
+   * First half of a software-rendered frame: everything behind the player's own aircraft goes straight into the
+   * picture, far to near. Other aircraft and wreckage follow on the canvas, dimmed by the smoke in front of them.
+   */
+  under(S: SceneIn, to: Viewer): void {
+    this.ready(S); this.ink = to; this.split = true; this.late.length = 0; this.mode("source-over"); this.decals(); this.sort(); this.cull(to.scale); let own = false;
+    for (let b = BK - 1; b >= 0; b--) for (let i = this.head[b]; i >= 0; i = this.next[i]) {
+      const k = this.kind[i], r = this.ref[i]; if (k === K.NONE) continue; if (k === K.JET && S.painter.list[r].tag === 0) own = true;
+      if (own) this.late.push({ k, r, T: 1, x: 0, y: -1e6 });
+      else if (k === K.JET) { const s = S.painter.list[r], m = s.m; this.late.push({ k, r, T: 1, x: m[0] * s.w * 0.5 + m[2] * s.h * 0.5 + m[4], y: m[1] * s.w * 0.5 + m[3] * s.h * 0.5 + m[5] }); }
+      else if (k === K.SEAT) this.late.push({ k, r, T: 1, x: 0, y: -1e6 });
+      else if (k === K.PART) this.show(i);
+      else this.item(k, r);
+    }
+    this.ink = null;
+  }
 
-    this.mode("source-over");
-    this.decals();
-    if (S.bolt) this.bolt(S.bolt);
+  draw(S: SceneIn): void {
+    const c = this.c; if (!this.split) this.ready(S); this.op = "";
+    c.save();
+    c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(0, 0, S.VW, S.VH); for (const h of S.holes) c.rect(h[0], h[1], h[2] - h[0], h[3] - h[1]); c.clip("evenodd");
+    c.imageSmoothingEnabled = true; this.mode("source-over");
+    if (this.split) { this.split = false; if (S.bolt) this.bolt(S.bolt); for (const l of this.late) if (l.k === K.JET) this.jet(S.painter.list[l.r], l.T); else this.item(l.k, l.r); }
+    else {
+      this.decals(); if (S.bolt) this.bolt(S.bolt); this.sort();
+      for (let b = BK - 1; b >= 0; b--) for (let i = this.head[b]; i >= 0; i = this.next[i]) this.item(this.kind[i], this.ref[i]);
+    }
+    this.streaks();
+    this.precipitation();
+    c.restore();
+    c.globalAlpha = 1; c.globalCompositeOperation = "source-over";
+  }
 
+  /** Files everything visible by distance. */
+  private sort(): void {
+    const S = this.S, { sim, p } = S, fx = sim.fx, q = this.proj;
     this.head.fill(-1); this.n = 0;
     const own = S.cockpit < 0.5 ? 0 : 1, d = fx.p;
     for (let i = 0, o = 0; i < MAXP; i++, o += PS) {
@@ -147,75 +195,95 @@ export class Scene {
     for (let i = 0, o = 0; i < NM; i++, o += MS) if (sim.mis[o + MF.LIVE] && q.pt(sim.mis[o], sim.mis[o + 1], sim.mis[o + 2])) this.push(K.MOTOR, i, q.z + 1);
     for (let i = 0, o = 0; i < ND; i++, o += DS) if (sim.deb[o + 14] > 0 && sim.deb[o + 13] === 100 && q.pt(sim.deb[o], sim.deb[o + 1], sim.deb[o + 2])) this.push(K.SEAT, i, q.z);
 
-    for (let b = BK - 1; b >= 0; b--) for (let i = this.head[b]; i >= 0; i = this.next[i]) {
-      const r = this.ref[i];
-      switch (this.kind[i]) {
-        case K.PART: this.particle(r); break;
-        case K.JET: this.jet(S.painter.list[r]); break;
-        case K.PLUME: this.plume(r); break;
-        case K.TRAIL: this.trail(r); break;
-        case K.RING: this.ring(r); break;
-        case K.FLARE: this.flare(r); break;
-        case K.CONE: this.cone(r); break;
-        case K.SHEET: this.sheet(r); break;
-        case K.MOTOR: this.motor(r); break;
-        case K.NAV: this.nav(r); break;
-        default: this.seat(r);
-      }
+  }
+  private item(k: number, r: number): void {
+    switch (k) {
+      case K.PART: this.particle(r); break;
+      case K.JET: this.jet(this.S.painter.list[r], 1); break;
+      case K.PLUME: this.plume(r); break;
+      case K.TRAIL: this.trail(r); break;
+      case K.RING: this.ring(r); break;
+      case K.FLARE: this.flare(r); break;
+      case K.CONE: this.cone(r); break;
+      case K.SHEET: this.sheet(r); break;
+      case K.MOTOR: this.motor(r); break;
+      case K.NAV: this.nav(r); break;
+      default: this.seat(r);
     }
-    this.streaks();
-    this.precipitation();
-    c.restore();
-    c.globalAlpha = 1; c.globalCompositeOperation = "source-over";
   }
 
-  private jet(s: Sprite): void {
+  private jet(s: Sprite, T: number): void {
     const { VW, VH } = this.S, m = s.m, q = this.proj, x = m[0] * s.w * 0.5 + m[2] * s.h * 0.5 + m[4], y = m[1] * s.w * 0.5 + m[3] * s.h * 0.5 + m[5];
     q.sx = clamp(x, 0, VW - 1); q.sy = clamp(y, 0, VH - 1); q.z = s.z;
     const X = ((q.sx - q.cx) * q.z) / q.foc, Y = ((q.cy - q.sy) * q.z) / q.foc, b = q.b;
     q.hd = Math.hypot(b[6] * q.z + b[0] * X + b[3] * Y, b[8] * q.z + b[2] * X + b[5] * Y);
-    const a = s.tag === 0 || q.z < 60 ? 1 : this.occ(14);
+    const a = (s.tag === 0 || q.z < 60 ? 1 : this.occ(14)) * T;
     if (a < 0.02) return;
     this.mode("source-over"); this.c.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]); this.c.globalAlpha = a;
     this.c.drawImage(s.art, 0, 0);
   }
 
-  private particle(i: number): void {
-    const S = this.S, q = this.proj, d = S.sim.fx.p, o = i * PS, type = d[o + F.TYPE], t = 1 - d[o + F.LIFE] / d[o + F.MAX], g = 1 - (1 - t) * (1 - t);
-    if (!q.pt(d[o], d[o + 1], d[o + 2])) return;
+  /** Screen place, size, opacity, look and tint of particle `i`, written to record `n`. False when there is nothing to draw. */
+  private gauge(i: number, n: number): boolean {
+    const S = this.S, q = this.proj, d = S.sim.fx.p, o = i * PS, type = d[o + F.TYPE], t = 1 - d[o + F.LIFE] / d[o + F.MAX], g = 1 - (1 - t) * (1 - t), w = this.rec, e = n * RC;
+    if (!q.pt(d[o], d[o + 1], d[o + 2])) return false;
     const size = d[o + F.S0] + (d[o + F.S1] - d[o + F.S0]) * g, r = (size * q.foc) / q.z;
-    if (r < 0.4 || !q.on(r)) return;
+    if (r < 0.4 || !q.on(r)) return false;
     let a = this.occ(size) * d[o + F.A];
-    if (a < 0.01) return;
-    // fade what is about to fill the lens, and shed big sprites once the fill budget is spent
+    if (a < 0.01) return false;
+    // fade what is about to fill the lens
     if (q.z < size * 1.6) a *= clamp(q.z / (size * 1.6), 0, 1);
-    const cost = r * r * 4;
-    if (r > 26) { if (this.area > S.budget && (i & 3) !== 0) return; this.area += cost; }
-    const sd = d[o + F.SEED], k = (sd * 8) | 0, sx = (k & 3) * PUFF, sy = (k >> 2) * PUFF, c = this.c;
-    c.setTransform(1, 0, 0, 1, 0, 0);
-    if (type === PT.GLOW) {
-      this.mode("lighter");
-      this.spot(this.glow.get(d[o + F.R] * 255, d[o + F.G] * 255, d[o + F.B] * 255), q.sx, q.sy, r * 1.5, a * (1 - t) ** 1.3);
-      return;
-    }
-    let img: Cv;
-    if (type === PT.FIRE) { this.mode(t < 0.42 ? "lighter" : "source-over"); img = this.ramp[Math.min(11, (t * 12) | 0)]; a *= smooth(1, 0.5, t) * 0.92; }
-    else {
-      this.mode("source-over");
+    const sd = d[o + F.SEED]; w[e] = q.sx; w[e + 1] = q.sy; w[e + 2] = r;
+    if (type === PT.GLOW) { a *= (1 - t) ** 1.3; w[e + 4] = 0; for (let k = 0; k < 3; k++) w[e + 5 + k] = d[o + F.R + k] * 255; }
+    else if (type === PT.FIRE) {
+      a *= smooth(1, 0.5, t) * 0.92; w[e + 4] = t < 0.42 ? 1 : 2;
+      const u = clamp(t * 12 - 0.5, 0, 10.99), m = this.ink ? u | 0 : Math.round(u), f = this.ink ? u - m : 0, A = this.ramp[m], B = this.ramp[Math.min(11, m + 1)]; for (let k = 0; k < 3; k++) w[e + 5 + k] = A[k] + (B[k] - A[k]) * f;
+    } else {
       const hot = type === PT.SMOKE && d[o + F.R] < 0.1 && t < 0.16 ? (0.16 - t) * 9 : 0, l = this.lit(d[o + F.R], d[o + F.G], d[o + F.B], q.hd, type === PT.SMOKE ? 0.86 + sd * 0.25 : 1.15);
-      img = this.smoke.get(Math.min(255, l[0] + hot * 120), Math.min(255, l[1] + hot * 52), Math.min(255, l[2] + hot * 14));
+      w[e + 4] = 3; w[e + 5] = Math.min(255, l[0] + hot * 120); w[e + 6] = Math.min(255, l[1] + hot * 52); w[e + 7] = Math.min(255, l[2] + hot * 14);
       a *= Math.min(1, t * 14 + 0.25) * (1 - t) ** (type === PT.SPRAY ? 0.8 : 1.25);
     }
-    c.globalAlpha = a > 1 ? 1 : a;
-    // mirror half of the variants so eight shapes read as sixteen
-    if (sd * 16 & 1) { c.setTransform(-1, 0, 0, 1, q.sx * 2, 0); }
-    c.drawImage(img, sx, sy, PUFF, PUFF, q.sx - r, q.sy - r, r * 2, r * 2);
+    w[e + 3] = Math.min(1, a);
+    // the sheets are lit from the upper left: turn them towards the sun, and mix both ways when it stands ahead or behind
+    w[e + 8] = ((sd * 8) | 0) + (Math.abs(this.side) > 0.3 ? (this.side > 0 ? 8 : 0) : ((sd * 16) & 1) * 8);
+    return a >= 0.006;
   }
+  private show(n: number): void {
+    const w = this.rec, e = n * RC, x = w[e], y = w[e + 1], r = w[e + 2], a = w[e + 3], how = w[e + 4], col = this.pc; for (let k = 0; k < 3; k++) col[k] = w[e + 5 + k];
+    if (how === 0) { this.mode("lighter"); this.spot(this.glow, x, y, r * 1.5, a, col[0], col[1], col[2]); return; }
+    this.mode(how === 1 ? "lighter" : "source-over"); this.billow(how === 3 ? this.smoke : this.fire, col, w[e + 8] & 7, x, y, r, a, w[e + 8] > 7);
+    if (this.ink) for (const l of this.late) { const u = (l.x - x) / r, v = (l.y - y) / r, c = 1 - u * u - v * v; if (c > 0) l.T *= 1 - Math.min(0.85, a * c); }
+  }
+  private particle(i: number): void {
+    if (!this.gauge(i, 0)) return; const r = this.rec[2];
+    if (r > 26) { if (this.area > this.S.budget && (i & 3) !== 0) return; this.area += r * r * 4; } // shed big sprites once the fill budget is spent
+    this.show(0);
+  }
+  private rec = new Float32Array(MAXI * RC); private veilT = new Float32Array(GX * GY);
+  /**
+   * Walks the sorted particles from the lens outwards and keeps those that can be seen: behind a few layers of thick
+   * smoke nothing shows, and drawing it anyway is what makes explosions expensive. `scale` is the picture's inner resolution.
+   */
+  private cull(scale: number): void {
+    const { VW, VH } = this.S, T = this.veilT.fill(1), w = this.rec, cx = VW / GX, cy = VH / GY; let area = 0; const most = this.S.budget;
+    for (let b = 0; b < BK; b++) for (let i = this.head[b]; i >= 0; i = this.next[i]) {
+      if (this.kind[i] !== K.PART) continue; const e = i * RC; if (!this.gauge(this.ref[i], i)) { this.kind[i] = K.NONE; continue; }
+      const x = w[e], y = w[e + 1], r = w[e + 2]; if (r < 9) continue;
+      const x0 = Math.max(0, ((x - r) / cx) | 0), x1 = Math.min(GX - 1, ((x + r) / cx) | 0), y0 = Math.max(0, ((y - r) / cy) | 0), y1 = Math.min(GY - 1, ((y + r) / cy) | 0), solid = w[e + 4] >= 2 ? w[e + 3] : 0; let see = 0;
+      for (let v = y0; v <= y1; v++) for (let u = x0; u <= x1; u++) {
+        const k = v * GX + u, t = T[k]; if (t > see) see = t;
+        if (solid > 0.05) { const dx = Math.max(Math.abs((u + 0.5) * cx - x) + cx * 0.5, 0) / r, dy = Math.max(Math.abs((v + 0.5) * cy - y) + cy * 0.5, 0) / r, c = 1 - (dx * dx + dy * dy) * 1.5; if (c > 0) T[k] = t * (1 - solid * Math.min(0.9, c * 1.6)); }
+      }
+      const px = Math.max(0, Math.min(VW, x + r) - Math.max(0, x - r)) * Math.max(0, Math.min(VH, y + r) - Math.max(0, y - r)) * scale * scale;
+      if (see * w[e + 3] < 0.028 || (area > most && r > 26)) this.kind[i] = K.NONE; else area += px;
+    }
+  }
+  private pc = [255, 255, 255];
 
   private basis(i: number): void { const q = this.S.sim.rq, v = this.v; qrot(q, i * 4, 1, 0, 0, v, 0); qrot(q, i * 4, 0, 1, 0, v, 3); qrot(q, i * 4, 0, 0, -1, v, 6); }
 
   private plume(i: number): void {
-    const { sim, p, time } = this.S, q = this.proj, v = this.v, a = i * 3, ab = sim.ab[i], c = this.c, fl = 0.93 + 0.07 * Math.sin(time * 71 + i) + 0.05 * Math.sin(time * 117);
+    const { sim, p, time } = this.S, q = this.proj, v = this.v, a = i * 3, ab = sim.ab[i], fl = 0.93 + 0.07 * Math.sin(time * 71 + i) + 0.05 * Math.sin(time * 117);
     this.basis(i); const jet = JETS[sim.kits[i].jet], [nx, ny, nz] = jet.noz, b = BURNERS[sim.kits[i].burner], h = b.halo, flame = this.art.flame(sim.kits[i].burner), wide = nx < 0.7 ? 0.46 : 0.6;
     const L = (5 + 4.4 * ab) * fl, back = smooth(-0.25, 0.45, v[6] * q.b[6] + v[7] * q.b[7] + v[8] * q.b[8]), night = 0.72 + 0.28 * p[P.NI];
     this.mode("lighter");
@@ -228,50 +296,48 @@ export class Scene {
       const dx = q.sx - x0, dy = q.sy - y0, l = Math.hypot(dx, dy);
       if (l > 1.2) {
         const w = (R * 2.3) / 64, nx = (-dy / l) * w, ny = (dx / l) * w;
-        c.setTransform(dx / 256, dy / 256, nx, ny, x0 - nx * 32, y0 - ny * 32); c.globalAlpha = Math.min(1, ab * night * o);
-        c.drawImage(flame, 0, 0);
+        this.stamp(flame, null, dx / 256, dy / 256, nx, ny, x0 - nx * 32, y0 - ny * 32, Math.min(1, ab * night * o));
       }
-      const g = this.glow.get(h[0], h[1], h[2]);
-      this.spot(g, x0 + dx * 0.1, y0 + dy * 0.1, R * 2.1, ab * o * back * 0.95);
-      this.spot(this.glow.get(b.rim[0] * 255, b.rim[1] * 255, b.rim[2] * 255), x0 + dx * 0.25, y0 + dy * 0.25, Math.max(3, R * (5 + 6 * p[P.NI])), ab * o * (0.16 + 0.3 * p[P.NI]));
+      this.spot(this.glow, x0 + dx * 0.1, y0 + dy * 0.1, R * 2.1, ab * o * back * 0.95, h[0], h[1], h[2]);
+      this.spot(this.glow, x0 + dx * 0.25, y0 + dy * 0.25, Math.max(3, R * (5 + 6 * p[P.NI])), ab * o * (0.16 + 0.3 * p[P.NI]), b.rim[0] * 255, b.rim[1] * 255, b.rim[2] * 255);
     }
   }
 
   private wt = [0, 0, 0];
   private trail(id: number): void {
-    const { sim } = this.S, q = this.proj, c = this.c, T = sim.fx.trails, h = sim.fx.trailHead[id], j = id >> 1, b = id * TL * 4, v = this.v;
+    const { sim } = this.S, q = this.proj, T = sim.fx.trails, h = sim.fx.trailHead[id], j = id >> 1, b = id * TL * 4, v = this.v;
     if (T[b + h * 4 + 3] < 0.02 && T[b + ((h + TL - 14) % TL) * 4 + 3] < 0.02) return;
     const w = this.wt; sim.tip(j, w); qrot(sim.rq, j * 4, id & 1 ? w[0] : -w[0], w[1], w[2], v, 9);
     if (!q.pt(sim.rpos[j * 3] + v[9], sim.rpos[j * 3 + 1] + v[10], sim.rpos[j * 3 + 2] + v[11])) return;
     const o = this.occ(4); if (o < 0.04) return;
     // soft textured segments: they stay smooth however close the camera flies past
-    this.mode("source-over"); const tex = this.vapour.get(...this.tone), dp = this.S.dpr; let px = q.sx, py = q.sy, pz = q.z;
+    this.mode("source-over"); const dp = this.S.dpr; let px = q.sx, py = q.sy, pz = q.z;
     for (let k = 0; k < TL - 3; k += 3) {
       const r = b + ((h - k - 2 + TL * 2) % TL) * 4, s = T[r + 3]; if ((T[r] === 0 && T[r + 2] === 0) || !q.pt(T[r], T[r + 1], T[r + 2])) break;
       const x = q.sx, y = q.sy, z = q.z, near = Math.min(z, pz), al = s * o * 0.6 * (1 - k / TL) ** 1.4 * smooth(7, 26, near), dx = x - px, dy = y - py, l = Math.hypot(dx, dy);
       if (al > 0.01 && l > 0.5 && l < 4000) {
         const w = clamp(((0.24 + k * 0.05) * q.foc) / near, 2.4 * dp, 46 * dp), nx = (-dy / l) * (w / 32), ny = (dx / l) * (w / 32), e = 0.12;
-        c.setTransform((dx * (1 + e * 2)) / 32, (dy * (1 + e * 2)) / 32, nx, ny, px - dx * e - nx * 16, py - dy * e - ny * 16); c.globalAlpha = al; c.drawImage(tex, 0, 0);
+        this.stamp(this.vapour, this.tone, (dx * (1 + e * 2)) / 32, (dy * (1 + e * 2)) / 32, nx, ny, px - dx * e - nx * 16, py - dy * e - ny * 16, al);
       }
       px = x; py = y; pz = z;
     }
   }
 
   private cone(i: number): void {
-    const { sim, time } = this.S, v = this.v, a = i * 3, k = sim.pg[i], img = this.disc.get(...(this.lit(1, 1, 1, 0, 1.15) as [number, number, number]));
+    const { sim, time } = this.S, v = this.v, a = i * 3, k = sim.pg[i], col = this.lit(1, 1, 1, 0, 1.15);
     this.basis(i); this.mode("source-over");
     const r = [v[0], v[1], v[2]], u = [v[3], v[4], v[5]], f = [v[6], v[7], v[8]];
     for (let n = 0; n < 5; n++) {
       const z = 2.6 - n * 1.5, R = (2.5 + n * 1.25) * (1 + 0.05 * Math.sin(time * 40 + n));
       for (let e = 0; e < 3; e++) { v[e] = r[e] * R; v[3 + e] = u[e] * R; }
-      this.quad(img, sim.rpos[a] + f[0] * z, sim.rpos[a + 1] + f[1] * z, sim.rpos[a + 2] + f[2] * z, k * (0.62 - n * 0.09));
+      this.quad(this.disc, sim.rpos[a] + f[0] * z, sim.rpos[a + 1] + f[1] * z, sim.rpos[a + 2] + f[2] * z, k * (0.62 - n * 0.09), col);
     }
   }
 
   private sheet(i: number): void {
     const { sim, time } = this.S, v = this.v, q = this.proj, a = i * 3, k = sim.vap[i];
     this.basis(i); this.mode("source-over");
-    const r = [v[0], v[1], v[2]], u = [v[3], v[4], v[5]], f = [v[6], v[7], v[8]], puff = this.smoke.get(...(this.lit(1, 1, 1, 0, 1.1) as [number, number, number]));
+    const r = [v[0], v[1], v[2]], u = [v[3], v[4], v[5]], f = [v[6], v[7], v[8]], col = this.lit(1, 1, 1, 0, 1.1);
     for (let s = -1; s <= 1; s += 2) {
       for (let e = 0; e < 3; e++) { v[e] = r[e] * 1.9 + u[e] * 0.3 * s; v[3 + e] = -f[e] * 4.6; }
       const w = 0.75 + 0.25 * Math.sin(time * 33 + s * 2 + i);
@@ -280,7 +346,7 @@ export class Scene {
         const z = 1.4 - n * 2.4, x = (1.5 + n * 0.55) * s;
         if (!q.pt(sim.rpos[a] + r[0] * x + u[0] * 0.9 + f[0] * z, sim.rpos[a + 1] + r[1] * x + u[1] * 0.9 + f[1] * z, sim.rpos[a + 2] + r[2] * x + u[2] * 0.9 + f[2] * z)) continue;
         const R = ((1.25 + n * 0.45) * q.foc) / q.z, e = (n * 3 + (s > 0 ? 1 : 0) + ((time * 22) | 0)) & 7;
-        this.c.setTransform(1, 0, 0, 1, 0, 0); this.c.globalAlpha = k * 0.3 * w; this.c.drawImage(puff, (e & 3) * PUFF, (e >> 2) * PUFF, PUFF, PUFF, q.sx - R, q.sy - R, R * 2, R * 2);
+        this.billow(this.smoke, col, e, q.sx, q.sy, R, k * 0.3 * w, false);
       }
     }
   }
@@ -291,13 +357,13 @@ export class Scene {
     const a = this.occ(3) * Math.min(1, f[o + 6] * 1.4); if (a < 0.02) return;
     const w = 0.88 + 0.12 * Math.sin(this.S.time * 60 + i * 2), R = Math.max(3.5, (1.5 * q.foc) / q.z) * w;
     this.mode("lighter");
-    this.spot(this.glow.get(255, 196, 120), q.sx, q.sy, R * 6, a * 0.42);
-    this.spot(this.glow.get(255, 244, 224), q.sx, q.sy, R * 2.4, a);
+    this.spot(this.glow, q.sx, q.sy, R * 6, a * 0.42, 255, 196, 120);
+    this.spot(this.glow, q.sx, q.sy, R * 2.4, a, 255, 244, 224);
     this.spot(this.art.glint, q.sx, q.sy, R * 6.5, a * 0.55);
   }
 
   private motor(i: number): void {
-    const m = this.S.sim.mis, o = i * MS, q = this.proj, age = m[o + MF.AGE], c = this.c;
+    const m = this.S.sim.mis, o = i * MS, q = this.proj, age = m[o + MF.AGE];
     if (age < 0.1 || age > 3.1) return;
     const vx = m[o + 3], vy = m[o + 4], vz = m[o + 5], l = 1 / Math.max(1, Math.hypot(vx, vy, vz)), x = m[o] - vx * l * 1.6, y = m[o + 1] - vy * l * 1.6, z = m[o + 2] - vz * l * 1.6;
     if (!q.pt(x, y, z)) return;
@@ -306,9 +372,9 @@ export class Scene {
     this.mode("lighter");
     if (q.pt(x - vx * l * 6, y - vy * l * 6, z - vz * l * 6)) {
       const dx = q.sx - x0, dy = q.sy - y0, L = Math.hypot(dx, dy);
-      if (L > 1.5) { const w = (R * 2.4) / 64, nx = (-dy / L) * w, ny = (dx / L) * w; c.setTransform(dx / 256, dy / 256, nx, ny, x0 - nx * 32, y0 - ny * 32); c.globalAlpha = a; c.drawImage(this.art.flame(1), 0, 0); }
+      if (L > 1.5) { const w = (R * 2.4) / 64, nx = (-dy / L) * w, ny = (dx / L) * w; this.stamp(this.art.flame(1), null, dx / 256, dy / 256, nx, ny, x0 - nx * 32, y0 - ny * 32, a); }
     }
-    this.spot(this.glow.get(255, 226, 180), x0, y0, R * 4, a); this.spot(this.glow.get(255, 150, 70), x0, y0, R * 12, a * 0.3);
+    this.spot(this.glow, x0, y0, R * 4, a, 255, 226, 180); this.spot(this.glow, x0, y0, R * 12, a * 0.3, 255, 150, 70);
   }
 
   private nav(i: number): void {
@@ -320,7 +386,7 @@ export class Scene {
       qrot(sim.rq, i * 4, L[n], L[n + 1], L[n + 2], v, 9);
       if (!q.pt(sim.rpos[a] + v[9], sim.rpos[a + 1] + v[10], sim.rpos[a + 2] + v[11])) continue;
       const o = this.occ(3), R = Math.max(2.4, (0.42 * q.foc) / q.z) * (n === 12 ? 2.4 : 1);
-      this.spot(this.glow.get(L[n + 3], L[n + 4], L[n + 5]), q.sx, q.sy, R * 2.4, k * o);
+      this.spot(this.glow, q.sx, q.sy, R * 2.4, k * o, L[n + 3], L[n + 4], L[n + 5]);
     }
   }
 
@@ -335,7 +401,7 @@ export class Scene {
     if (!q.pt(r[o], r[o + 1], r[o + 2])) return;
     const a = this.occ(40), c = this.S.sim.dustC, R = r[o + 6];
     v[0] = R; v[1] = 0; v[2] = 0; v[3] = 0; v[4] = 0; v[5] = R; this.mode("source-over");
-    this.quad(this.disc.get(...(this.lit(c[0], c[1], c[2], q.hd, 1.2) as [number, number, number])), r[o], r[o + 1], r[o + 2], r[o + 11] * k * a);
+    this.quad(this.disc, r[o], r[o + 1], r[o + 2], r[o + 11] * k * a, this.lit(c[0], c[1], c[2], q.hd, 1.2));
   }
 
   /** Ejection seat, then a small canopy once it has slowed. */

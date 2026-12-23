@@ -140,7 +140,7 @@ export class Env {
     const fl = this.flash;
     for (let k = 0; k < 3; k++) {
       p[P.LC + k] = s.sun[k] * ex * (1 - 0.3 * over);
-      p[P.AM + k] = (s.amb[k] * (1 - ds) + g * [0.97, 1, 1.04][k] * ds) * ex * dim * 1.86 + fl * [0.62, 0.68, 0.85][k];
+      p[P.AM + k] = (s.amb[k] * (1 - ds) + g * [0.97, 1, 1.04][k] * ds) * ex * dim * 2.2 + fl * [0.62, 0.68, 0.85][k];
       p[P.AG + k] = (s.sun[k] * Math.max(0, dir[1]) + s.amb[k]) * 0.16 * ex;
       p[P.CC + k] = s.cloudSun[k] * ex;
       p[P.FG + k] = (1 - 0.42 * oc - 0.24 * w.storm * under) + fl * 0.35;
@@ -148,8 +148,10 @@ export class Env {
     }
     // light bounced off bright ground fills the shadows: strongest over snow, then sand
     const bm = this.biome, bounce = blend(bm, BF.BOUNCE), day = smooth(-2 * DEG, 14 * DEG, sun.el) * (1 - oc);
-    // clear daylight: a warm key against a cobalt fill, so shaded valleys glow instead of going grey
-    for (let k = 0; k < 3; k++) { p[P.AM + k] = p[P.AM + k] * (1 + [-0.1, 0, 0.13][k] * day) + p[P.AG + k] * bounce; p[P.LC + k] *= 1 + [0.09, 0.02, -0.05][k] * (1 - over); p[P.FG + k] *= 1 + (blend(bm, BF.HR + k) - 1) * 0.9; }
+    // clear daylight: a warm key against a cool fill
+    for (let k = 0; k < 3; k++) { p[P.AM + k] = p[P.AM + k] * (1 + [-0.04, 0, 0.055][k] * day) + p[P.AG + k] * bounce; p[P.LC + k] *= 1 + [0.09, 0.02, -0.05][k] * (1 - over); p[P.FG + k] *= 1 + (blend(bm, BF.HR + k) - 1) * 0.9; }
+    // a camera balanced for daylight sees open shade as cool, not as blue: pull the fill towards its own brightness
+    const am = lum(p.subarray(P.AM, P.AM + 3)); for (let k = 0; k < 3; k++) p[P.AM + k] = (p[P.AM + k] + (am * [1.02, 1, 1.04][k] - p[P.AM + k]) * 0.46 * day) * (1 + 0.2 * day);
     const hz = w.haze * (0.6 + this.humidity * 0.8);
     p[P.FR] = 5.2e-6; p[P.FR + 1] = 11.5e-6; p[P.FR + 2] = 25e-6;
     p[P.FM] = 9e-6 * hz; const vm = blend(bm, BF.MIST) * (1 - 0.6 * Math.min(1, w.wind / 14)), wm = 4.2e-4 * w.mist + 0.6e-4 * w.rain + 1.1e-4 * w.snow; p[P.MI] = wm + vm; p[P.MH] = (wm * (230 + 420 * (w.rain + w.snow)) + vm * blend(bm, BF.MISTH)) / (wm + vm + 1e-12) || 230;

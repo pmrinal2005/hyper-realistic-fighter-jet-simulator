@@ -28,6 +28,7 @@ export class Camera {
   view: number = VIEW.ORBIT;
   /** Set when the camera jumps, so the renderer cannot reuse what it has. */
   cut = true;
+  private dead = false;
   /** Rig in use: follows `view` except while the wreck is being tracked. */
   rig: number = VIEW.ORBIT;
   private from: number = VIEW.ORBIT;
@@ -97,6 +98,12 @@ export class Camera {
       else { this.from = this.rig; this.rig = want; this.t = 0; this.rate = want === VIEW.WRECK ? 1.8 : 1; }
     }
     if (this.t < 1) this.t = Math.min(1, this.t + dt * this.rate);
+    // the impact is a film cut to a stand-off camera: sliding there would drag the lens along the ground
+    if (st === ST.DEAD && !this.dead && this.view !== VIEW.ORBIT) {
+      const x = wrapD(this.pos[0] - sim.pos[0]), z = wrapD(this.pos[2] - sim.pos[2]), h = Math.hypot(x, z), X = h > 4 ? x / h : 0.8, Z = h > 4 ? z / h : 0.6;
+      this.wp[0] = sim.pos[0] + X * 105; this.wp[1] = sim.pos[1] + 30; this.wp[2] = sim.pos[2] + Z * 105; this.rig = VIEW.WRECK; this.t = 1; this.cut = true;
+    }
+    this.dead = st === ST.DEAD;
 
     // chase springs: aim between the nose and the flight path, partial roll follow
     const f = this.cf, u = this.cu, v = this.v;
