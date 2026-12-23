@@ -174,6 +174,9 @@ IN float maxf(float a, float b) { return wasm_f32x4_extract_lane(wasm_f32x4_pmax
 IN float minf(float a, float b) { return a < b ? a : b; }
 IN float maxf(float a, float b) { return a > b ? a : b; }
 #endif
+#ifndef __wasm_bulk_memory__
+void* memset(void* d, int v, unsigned long n) { u8* p = (u8*)d; for (unsigned long i = 0; i < n; i++) p[i] = (u8)v; return d; }
+#endif
 IN float absf(float a) { return __builtin_fabsf(a); }
 IN float clampf(float x, float a, float b) { return x < a ? a : x > b ? b : x; }
 IN int mini(int a, int b) { return a < b ? a : b; }
@@ -541,6 +544,21 @@ static void reflect(Ctx* c, int r0, int rT, float turn, int ai, float da) {
   }
 }
 
+/**
+ * Billow texture of a cloud. It is read on spheres of fixed size around the eye, a power of two apart, and faded from
+ * one to the next with distance. Reading it at the cloud's own measured depth instead would wind the pattern up into
+ * ripples wherever that depth changes. `side` turns the reading plane towards the viewer, so it never shears either.
+ */
+IN float billow(const i8* T, float sA, float cA, float sl, float X, float Y, float Z, float side, float D) {
+  union { float f; int i; } u; u.f = D; const int e = u.i >> 23; float f = (u.i & 0x7fffff) * (1 / 8388608.f), sum = 0; f = clampf(f * 1.4f - 0.2f, 0, 1);
+  for (int k = 0; k < 2; k++) {
+    const float w = k ? f : 1 - f; if (w <= 0) continue;
+    const float R = fbits2((e + k) << 23), q = 256 / R, y = (Y + sl * R) * q + 2048, a = (Z - cA * R) * q, b = (X + sA * R) * q + 77; float n = 0;
+    if (side > 0) n += side * (wisp2(T, a, y) + 0.42f * wisp2(T, a * 2.7f, y * 2.7f)); if (side < 1) n += (1 - side) * (wisp2(T, b, y) + 0.42f * wisp2(T, b * 2.7f, y * 2.7f));
+    sum += w * n;
+  }
+  return sum;
+}
 #define NBY 160
 /** Sky, eroded cloud, bloom, tone map and ridge anti-aliasing for one column. */
 static void compose(Ctx* c, float sA, float cA, int r0, int r1, int rT, int* pol, int n) {
@@ -552,7 +570,7 @@ static void compose(Ctx* c, float sA, float cA, int r0, int r1, int rT, int* pol
     const int bw = c->I[I_BW], bh = c->I[I_BH]; float gx = turn - c->I[I_BX]; if (gx < -1) gx += 256; else if (gx > 255) gx -= 256; gx = clampf(gx - 0.5f, 0, bw - 1.01f); const int ix = (int)gx; const f4 fx = sp(gx - ix), *A = BM + ix * bh, *B = A + bh; const float k = CS * (NBY / 4) / p[F_VS], y0 = rl0 * k - c->I[I_BY] - 0.5f;
     for (int i = maxi(0, r0 / CS - rl0), e = mini(NR, r1 / CS + 2 - rl0); i <= e; i++) { const float y = clampf(y0 + i * k, 0, bh - 1.01f); const int j = (int)y; const f4 u = A[j] + (B[j] - A[j]) * fx, v = A[j + 1] + (B[j + 1] - A[j + 1]) * fx; BL[i] = u + (v - u) * sp(y - j); }
   } else for (int i = 0; i <= NR; i++) BL[i] = sp(0);
-  float er = 0, lastI = 0; int lastq = -9;
+  float er = 0; int lastq = -9; const float side = clampf((absf(sA) - absf(cA)) * 2.5f + 0.5f, 0, 1);
   f4* BN = n & 3 ? 0 : PTR(f4, I_BN); float* BC = PTR(float, I_BC); const int bo = ((int)turn & 255) * NBY; const float kb = (NBY / 4) / p[F_VS];
   for (int q = r0; q <= r1;) {
     const int i = q / CS, qe = mini(r1, i * CS + CS - 1), o = i - rl0; const float f = (q - i * CS) * iCS;
@@ -568,17 +586,8 @@ static void compose(Ctx* c, float sA, float cA, int r0, int r1, int rT, int* pol
         if (w > 0) {
           float T2 = T, br = w;
           if (k0 > 0.02f) {
-            // full-resolution erosion anchored to the cloud surface in world space; every weight is continuous
-            if ((q & 1) || q != lastq + 1) {
-              const float D = 1 / iD, jump = (iD - lastI) * D * 55; lastI = iD; er = 0;
-              if (D < 29000) {
-                const float hy = (CY + slope[q] * D) * 0.115f, wx = (cX + sA * D) * 0.094f + hy, wy = (cZ - cA * D) * 0.094f + hy * 0.7f, lod = clampf((D - 2600) * 2.2727e-4f, 0, 1);
-                if (lod < 1) er = wisp2(WT, wx, wy) * (1 - lod) * (D / (D + 1100));
-                if (lod > 0) er += wisp2(WT, wx * 0.27f + 31, wy * 0.27f + 17) * lod * (1 - D * (1 / 30000.f));
-                else if (D < 1500) er += wisp2(WT, wx * 3.1f + 7, wy * 3.1f + 3) * 0.35f * (1 - D * (1 / 1500.f)) * (D / (D + 300));
-                er *= 0.0078f / (1 + jump * jump) * clampf((D - 420) * 1.1e-3f, 0, 1);
-              }
-            }
+            // full-resolution erosion of the cloud surface; every weight is continuous
+            if ((q & 1) || q != lastq + 1) { const float D = 1 / iD; er = D > 420 && D < 30000 ? billow(WT, sA, cA, slope[q], cX, CY, cZ, side, D) * 0.0072f * (D / (D + 900)) * minf(minf(1, (D - 420) * 1.1e-3f), (30000 - D) * 1e-4f) : 0; }
             lastq = q; const float k = er * k0; T2 = clampf(T - k * 3 * op * T, 0, 1); br = ((w * (1 - T2)) / op) * (1 + k * 0.24f);
           }
           B = B * sp(1 - (1 - T2) * w) + C * sp(br);
@@ -628,7 +637,7 @@ X(columns)(Ctx* c, int a, int b) {
     for (int q = r0, e = mini(rT, r1 + 1); q < e; q++) pol[q] = (pol[q] & 0xffffff) | (dcode(dep[q]) << 24);
     for (int q = maxi(r0, rT); q <= r1; q++) pol[q] &= 0xffffff;
     // a little of the edge colour past the covered span, for the moments the view outruns the prediction
-    for (int q = r1 + 1, e = mini(rB + stride - 1, r1 + 140), k = pol[r1]; q <= e; q++) pol[q] = k; for (int q = maxi(rB, r0 - 140), k = pol[r0]; q < r0; q++) pol[q] = k;
+    const int pad = r1 - r0 < 12 ? stride : 140; for (int q = r1 + 1, e = mini(rB + stride - 1, r1 + pad), k = pol[r1]; q <= e; q++) pol[q] = k; for (int q = maxi(rB, r0 - pad), k = pol[r0]; q < r0; q++) pol[q] = k;
     PTR(int, I_TMPC)[n] = rT;
     if (!(n & 3)) {
       float *D = IDP + ((n + lc) >> 2) * DS; f4* E = TDP + ((n + lc) >> 2) * DS;
@@ -637,7 +646,7 @@ X(columns)(Ctx* c, int a, int b) {
         D[(q - rB) >> 2] = z > g * op ? z + g * (1 - op) : g; E[(q - rB) >> 2] = (f4){ q < rT ? dep[q] : 1e9f, T, z > 1e-9f ? op / z : 90000, 0 };
       }
       // hold the last depth past the covered span so edge lookups stay sane
-      const int e0 = (((r0 - rB + 3) & ~3)) >> 2, e1 = (r1 - rB) >> 2; if (e1 >= e0) { for (int k = maxi(0, e0 - 36); k < e0; k++) { D[k] = D[e0]; E[k] = E[e0]; } for (int k = e1 + 1; k <= mini(DS - 2, e1 + 36); k++) { D[k] = D[e1]; E[k] = E[e1]; } }
+      const int e0 = (((r0 - rB + 3) & ~3)) >> 2, e1 = (r1 - rB) >> 2; if (e1 >= e0) { const int far = (pad >> 2) + 1; for (int k = maxi(0, e0 - far); k < e0; k++) { D[k] = D[e0]; E[k] = E[e0]; } for (int k = e1 + 1; k <= mini(DS - 2, e1 + far); k++) { D[k] = D[e1]; E[k] = E[e1]; } }
     }
   }
 }
@@ -917,10 +926,21 @@ X(relief2)(Ctx* c, const float* G, int gw, int gh, int W, int H, float* N, const
       const int t = y - yb; int U = nu + uy * t, V = nv + vy * t, E = fu + gy * t, F = fv + hy * t; const int dU = ux + uc * t, dV = vx + vc * t, dE = gx + gc * t, dF = hx + hc * t; int* q = out + y * W + xb;
       for (int x = xb; x < xe; x++, U += dU, V += dV, E += dE, F += dF, q++) {
 #ifdef __wasm_simd128__
-        if (x + 4 <= xe && (int)ALPHA(U, V) >= thr && (int)ALPHA(U + dU * 3, V + dV * 3) >= thr && (int)ALPHA(U + dU, V + dV) >= thr && (int)ALPHA(U + dU * 2, V + dV * 2) >= thr) {
-          v128_t m0, m1, m2, m3; const int pole = 0, nC = 0; TAKE(m0, U, V) TAKE(m1, U + dU, V + dV) TAKE(m2, U + dU * 2, V + dV * 2) TAKE(m3, U + dU * 3, V + dV * 3)
-          wasm_v128_store(q, wasm_v128_or(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(JOIN(m0, m1), 8), wasm_u16x8_shr(JOIN(m2, m3), 8)), wasm_i32x4_splat(0xff000000)));
-          x += 3; q += 3; U += dU * 3; V += dV * 3; E += dE * 3; F += dF * 3; continue;
+        if (x + 4 <= xe) {
+          // four neighbours on one side of the outline are done together, whichever side it is
+          const int k0 = (int)ALPHA(U, V) >= thr, k1 = (int)ALPHA(U + dU, V + dV) >= thr, k2 = (int)ALPHA(U + dU * 2, V + dV * 2) >= thr, k3 = (int)ALPHA(U + dU * 3, V + dV * 3) >= thr, near4_ = k0 & k1 & k2 & k3; int a = U, b = V, da = dU, db = dV, ok = near4_;
+          if (!(k0 | k1 | k2 | k3)) {
+            const int z = ALPHA(E, F), y = ALPHA(E + dE * 3, F + dF * 3);
+            if (z - y < 3 && y - z < 3) { const float w = z ? clampf((qOf[z] - far) * per, 0, 1) : 0; a = E + (int)((U - E) * w); b = F + (int)((V - F) * w); da = dE + (int)((dU - dE) * w); db = dF + (int)((dV - dF) * w); ok = 1; }
+          }
+          if (ok) {
+            v128_t m[4], all = wasm_i32x4_splat(0);
+            for (int j = 0; j < 4; j++, a += da, b += db) { const int* p_ = pol + (b >> 16) * pitch + (a >> 16); const v128_t s = wasm_v128_load64_lane(p_ + pitch, wasm_v128_load64_zero(p_), 1), *w = (const v128_t*)((const u8*)WT + ((((a >> 8) & 240) | ((b >> 12) & 15)) << 5)); all = wasm_u8x16_max(all, s); m[j] = wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(s), w[0]), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(s), w[1])); }
+            if (near4_ || !wasm_v128_any_true(wasm_i32x4_ge(wasm_u32x4_shr(all, 24), wasm_i32x4_splat(thr)))) {
+              wasm_v128_store(q, wasm_v128_or(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(JOIN(m[0], m[1]), 8), wasm_u16x8_shr(JOIN(m[2], m[3]), 8)), wasm_i32x4_splat(0xff000000)));
+              x += 3; q += 3; U += dU * 3; V += dV * 3; E += dE * 3; F += dF * 3; continue;
+            }
+          }
         }
 #endif
         const int* P = pol + (V >> 16) * pitch + (U >> 16);
@@ -1198,17 +1218,29 @@ X(frost)(int* out, int W, int x0, int y0, int x1, int y1, f4* T, int rad) {
     }
   }
 }
-/** Lays runs of premultiplied pixels over a picture: n runs of [offset, length], pixels back to back. */
-X(lay)(int* out, const int* runs, int n, const int* px) {
-  for (int i = 0; i < n; i++) { int* o = out + runs[i * 2]; for (int k = 0, e = runs[i * 2 + 1]; k < e; k++, px++) { const int s = *px, t = 256 - ((u32)s >> 24); o[k] = t <= 1 ? s : (s + ((((o[k] & M) * t) >> 8) & M) + ((((o[k] & 0xff00) * t) >> 8) & 0xff00)) | 0xff000000; } }
+/** n premultiplied pixels over n others, tinted: channel multipliers 0..256. */
+IN void over(int* o, const int* s, int n, int mr, int mg, int mb, int ma) {
+  int i = 0;
+#ifdef __wasm_simd128__
+  const v128_t mul = wasm_i16x8_make(mr, mg, mb, ma, mr, mg, mb, ma), k256 = wasm_i16x8_splat(256), ff = wasm_i32x4_splat(0xff000000);
+  for (; i + 4 <= n; i += 4) {
+    const v128_t S = wasm_v128_load(s + i); if (!wasm_v128_any_true(S)) continue; const v128_t D = wasm_v128_load(o + i);
+#define OVER(E) ({ const v128_t t = wasm_u16x8_shr(wasm_i16x8_mul(E(S), mul), 8), A = wasm_i16x8_shuffle(t, t, 3, 3, 3, 3, 7, 7, 7, 7); wasm_i16x8_add(t, wasm_u16x8_shr(wasm_i16x8_mul(E(D), wasm_i16x8_sub(k256, wasm_i16x8_add(A, wasm_u16x8_shr(A, 7)))), 8)); })
+    wasm_v128_store(o + i, wasm_v128_or(wasm_u8x16_narrow_i16x8(OVER(wasm_u16x8_extend_low_u8x16), OVER(wasm_u16x8_extend_high_u8x16)), ff));
+  }
+#endif
+  for (; i < n; i++) { const int v = s[i]; if (!v) continue; const int A = ((u32)v >> 24) * ma >> 8, k = 256 - A - (A >> 7), D = o[i]; o[i] = 0xff000000 | ((((v & 255) * mr) >> 8) + (((D & 255) * k) >> 8)) | ((((((v >> 8) & 255) * mg) >> 8) + ((((D >> 8) & 255) * k) >> 8)) << 8) | ((((((v >> 16) & 255) * mb) >> 8) + ((((D >> 16) & 255) * k) >> 8)) << 16); }
 }
+/** Lays runs of premultiplied pixels over a picture: n runs of [offset, length], pixels back to back. */
+X(lay)(int* out, const int* runs, int n, const int* px) { for (int i = 0; i < n; i++) { const int e = runs[i * 2 + 1]; over(out + runs[i * 2], px, e, 256, 256, 256, 256); px += e; } }
 
 // ── effects: smoke, fire, glows, vapour and ground decals, painted straight into the picture ──
 /**
  * One tinted sprite under the canvas-style matrix [a b c d e f] (texture to screen), over (or, flag 1, added to) W x H
  * pixels. Texels are premultiplied; r g b are 0..255, al 0..256. Flag 2: nothing lives outside the inscribed circle.
+ * `span`, if given, holds the first and last texel of every row that is not empty.
  */
-X(blit)(int* out, int W, int H, const int* tex, int pitch, int tw, int th, const s8* WT, float a, float b, float c, float d, float e, float f, int r, int g, int bl, int al, int flags) {
+X(blit)(int* out, int W, int H, const int* tex, int pitch, int tw, int th, const s8* WT, float a, float b, float c, float d, float e, float f, int r, int g, int bl, int al, int flags, const u16* span) {
   const float det = a * d - b * c; if (absf(det) < 1e-7f || al < 1) return; const float q = 1 / det, ux = d * q, uy = -c * q, vx = -b * q, vy = a * q;
   const float cx = a * tw * 0.5f + c * th * 0.5f + e, cy = b * tw * 0.5f + d * th * 0.5f + f, ex = (absf(a) * tw + absf(c) * th) * 0.5f, ey = (absf(b) * tw + absf(d) * th) * 0.5f;
   if (cx + ex < 0 || cy + ey < 0 || cx - ex > W || cy - ey > H) return;
@@ -1223,10 +1255,29 @@ X(blit)(int* out, int W, int H, const int* tex, int pitch, int tw, int th, const
 #define SPAN(o, s, m) if (absf(s) > 1e-7f) { const float i_ = 1 / (s), p_ = (0.f - (o)) * i_, q_ = ((m) - (o)) * i_; lo = maxf(lo, minf(p_, q_)); hi = minf(hi, maxf(p_, q_)); } else if ((o) < 0 || (o) > (m)) continue;
     SPAN(u0, ux, um) SPAN(v0, vx, vm)
     if (flags & 2) { const float t = (y + 0.5f - cy) / ey, h = 1 - t * t; if (h <= 0) continue; const float w = ex * sqrf(h); lo = maxf(lo, cx - w); hi = minf(hi, cx + w); }
+    if (span && absf(ux) > 0.02f) {
+      // only the stretch in which the rows of texels this line passes through hold anything
+      const float va = v0 + vx * lo, vb = v0 + vx * hi; const int ra = maxi(0, (int)minf(va, vb)), rb = mini(th - 1, (int)maxf(va, vb) + 1);
+      if (rb - ra < 40) { int s0 = 65535, s1 = -1; for (int k = ra; k <= rb; k++) if (span[k * 2 + 1] >= span[k * 2]) { s0 = mini(s0, span[k * 2]); s1 = maxi(s1, span[k * 2 + 1]); } if (s1 < 0) continue; const float i_ = 1 / ux, p_ = (s0 - 1.f - u0) * i_, q_ = (s1 + 1.f - u0) * i_; lo = maxf(lo, minf(p_, q_)); hi = minf(hi, maxf(p_, q_)); }
+    }
     int x = (int)lo, n = (int)hi; if (x < lo) x++; if (n > W) n = W; if (x >= n) continue;
     const int du = (int)(ux * 65536.f), dv = (int)(vx * 65536.f), uM = (int)(um * 65536.f), vM = (int)(vm * 65536.f); int u = (int)((u0 + ux * x) * 65536.f), v = (int)((v0 + vx * x) * 65536.f); int* o = out + y * W;
 #ifdef __wasm_simd128__
 #define TEX(m, u, v) { const int uu = maxi(0, mini(uM, u)), vv = maxi(0, mini(vM, v)); PICK(m, tex + (vv >> 16) * pitch + (uu >> 16), (((uu >> 8) & 240) | ((vv >> 12) & 15)) << 5) }
+    if (x + 4 <= n) {
+      // the span keeps every sample inside the texture, so four of them are found at once and need no clamping
+      const v128_t ramp = wasm_i32x4_const(0, 1, 2, 3), pt = wasm_i32x4_splat(pitch), d4 = wasm_i32x4_splat(du * 4), e4 = wasm_i32x4_splat(dv * 4), zero = wasm_i32x4_splat(0); v128_t U = wasm_i32x4_add(wasm_i32x4_splat(u), wasm_i32x4_mul(wasm_i32x4_splat(du), ramp)), V = wasm_i32x4_add(wasm_i32x4_splat(v), wasm_i32x4_mul(wasm_i32x4_splat(dv), ramp));
+      for (; x + 4 <= n; x += 4, u += 4 * du, v += 4 * dv, U = wasm_i32x4_add(U, d4), V = wasm_i32x4_add(V, e4)) {
+        const v128_t U_ = wasm_i32x4_max(zero, wasm_i32x4_min(U, wasm_i32x4_splat(uM))), V_ = wasm_i32x4_max(zero, wasm_i32x4_min(V, wasm_i32x4_splat(vM))), ad = wasm_i32x4_shl(wasm_i32x4_add(wasm_i32x4_shr(U_, 16), wasm_i32x4_mul(wasm_i32x4_shr(V_, 16), pt)), 2), wi = wasm_i32x4_shl(wasm_v128_or(wasm_v128_and(wasm_i32x4_shr(U_, 8), wasm_i32x4_splat(240)), wasm_v128_and(wasm_u32x4_shr(V_, 12), wasm_i32x4_splat(15))), 5);
+        const long long a0 = wasm_i64x2_extract_lane(ad, 0), a1 = wasm_i64x2_extract_lane(ad, 1), w0 = wasm_i64x2_extract_lane(wi, 0), w1 = wasm_i64x2_extract_lane(wi, 1); v128_t m0, m1, m2, m3; const u8* B_ = (const u8*)tex;
+        PICK(m0, (const int*)(B_ + (int)a0), w0) PICK(m1, (const int*)(B_ + (int)(a0 >> 32)), w0 >> 32) PICK(m2, (const int*)(B_ + (int)a1), w1) PICK(m3, (const int*)(B_ + (int)(a1 >> 32)), w1 >> 32)
+        const v128_t s0 = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_shr(JOIN(m0, m1), 8), mul), 8), s1 = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_shr(JOIN(m2, m3), 8), mul), 8); if (!wasm_v128_any_true(wasm_v128_or(s0, s1))) continue;
+        const v128_t D = wasm_v128_load(o + x), D0 = wasm_u16x8_extend_low_u8x16(D), D1 = wasm_u16x8_extend_high_u8x16(D); v128_t R0, R1;
+        if (add) { R0 = wasm_i16x8_add(D0, s0); R1 = wasm_i16x8_add(D1, s1); }
+        else { const v128_t A0 = wasm_i16x8_shuffle(s0, s0, 3, 3, 3, 3, 7, 7, 7, 7), A1 = wasm_i16x8_shuffle(s1, s1, 3, 3, 3, 3, 7, 7, 7, 7); R0 = wasm_i16x8_add(s0, wasm_u16x8_shr(wasm_i16x8_mul(D0, wasm_i16x8_sub(k256, wasm_i16x8_add(A0, wasm_u16x8_shr(A0, 7)))), 8)); R1 = wasm_i16x8_add(s1, wasm_u16x8_shr(wasm_i16x8_mul(D1, wasm_i16x8_sub(k256, wasm_i16x8_add(A1, wasm_u16x8_shr(A1, 7)))), 8)); }
+        wasm_v128_store(o + x, wasm_v128_or(wasm_u8x16_narrow_i16x8(R0, R1), full));
+      }
+    }
     for (; x + 2 <= n; x += 2, u += 2 * du, v += 2 * dv) {
       v128_t m0, m1; TEX(m0, u, v) TEX(m1, u + du, v + dv) const v128_t s = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_shr(JOIN(m0, m1), 8), mul), 8);
       if (!wasm_v128_any_true(s)) continue;
@@ -1240,6 +1291,100 @@ X(blit)(int* out, int W, int H, const int* tex, int pitch, int tw, int th, const
 #define CH1(s) ((((p0 >> s) & 255) * w0 + ((p1 >> s) & 255) * w1 + ((p2 >> s) & 255) * w2 + ((p3 >> s) & 255) * w3) >> 8)
       const int A = (CH1(24) * al) >> 8, k = add ? 256 : 256 - A - (A >> 7), D = o[x];
       o[x] = 0xff000000 | mini(255, ((CH1(0) * mr) >> 8) + (((D & 255) * k) >> 8)) | (mini(255, ((CH1(8) * mg) >> 8) + ((((D >> 8) & 255) * k) >> 8)) << 8) | (mini(255, ((CH1(16) * mb) >> 8) + ((((D >> 16) & 255) * k) >> 8)) << 16);
+    }
+  }
+}
+
+// ── instruments: symbols, lettering and veils, laid over the finished picture ─
+// A canvas would draw these in software after our own work is done, and copy the whole picture once more to do it.
+#define TOI(a) __builtin_convertvector(a, i4)
+/** Moves four pixels towards one colour, each by its own share k, or adds that much of it. */
+IN i4 wash4(i4 p, const float* c, f4 k, int add) {
+  const f4 r = tof(p & 255), g = tof((p >> 8) & 255), b = tof((p >> 16) & 255), h = sp(0.5f), top = sp(255); f4 R, G, B;
+  if (add) { R = r + sp(c[0]) * k; G = g + sp(c[1]) * k; B = b + sp(c[2]) * k; R = SEL(R > top, top, R); G = SEL(G > top, top, G); B = SEL(B > top, top, B); }
+  else { R = r + (sp(c[0]) - r) * k + h; G = g + (sp(c[1]) - g) * k + h; B = b + (sp(c[2]) - b) * k + h; }
+  return TOI(R) | TOI(G) << 8 | TOI(B) << 16 | (int)0xff000000;
+}
+#define RGBF(n, c) const float n[3] = { (float)((c) & 255), (float)(((c) >> 8) & 255), (float)(((c) >> 16) & 255) }
+/** Keeps the smaller of four stored distances and four new ones, sixteenths of a pixel. */
+IN void near4(u8* d, f4 q) {
+#ifdef __wasm_simd128__
+  const v128_t a = wasm_i32x4_trunc_sat_f32x4((v128_t)q), b = wasm_i16x8_narrow_i32x4(a, a); wasm_v128_store32_lane(d, wasm_u8x16_min(wasm_u8x16_narrow_i16x8(b, b), wasm_v128_load32_zero(d)), 0);
+#else
+  for (int i = 0; i < 4; i++) { const int v = q[i] > 255 ? 255 : (int)q[i]; if (v < d[i]) d[i] = v; }
+#endif
+}
+/**
+ * Strokes n segments [x0 y0 x1 y1] as one shape with round ends: a line of radius r over a soft edge of radius hr.
+ * D is a field of distances, all 255 between calls; E holds the touched stretch of every row.
+ */
+X(strokes)(int* out, int W, int H, const float* S, int n, u8* D, int* E, float r, int col, float al, float hr, int hcol, float hal, int add) {
+  const float R = minf(maxf(r, hal > 0 ? hr : 0) + 0.5f, 15.4f); const int P = (W + 3) & ~3; int top = H, bot = -1; const f4 ramp = { 0, 1, 2, 3 }, zero = sp(0), one = sp(1);
+  for (int i = 0; i < n; i++, S += 4) {
+    const float ax = S[0] - 0.5f, ay = S[1] - 0.5f, bx = S[2] - 0.5f, by = S[3] - 0.5f, dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy, yl = minf(ay, by) - R, yh = maxf(ay, by) + R, xl = minf(ax, bx) - R, xh = maxf(ax, bx) + R;
+    if (l2 > 1e9f || yh < 0 || xh < 0 || yl > H - 1 || xl > W - 1) continue;
+    const int y0 = (int)maxf(0, yl + 0.999f), y1 = (int)minf(H - 1, yh), st = absf(dy) > 1e-3f; const float k = st ? dx / dy : 0, half = st ? R * sqrf(l2) / absf(dy) : 0; const f4 X4 = sp(dx), Y4 = sp(dy), I4 = sp(l2 > 1e-6f ? 1 / l2 : 0); if (y0 < top) top = y0; if (y1 > bot) bot = y1;
+    for (int y = y0; y <= y1; y++) {
+      const float vy = y - ay; float lo = xl, hi = xh; if (st) { const float c = ax + k * vy; lo = maxf(lo, c - half); hi = minf(hi, c + half); } if (hi < 0) continue;
+      const int x0 = (int)maxf(0, lo) & ~3, x1 = (int)minf(W - 1, hi); if (x0 > x1) continue; if (x0 < E[y * 2]) E[y * 2] = x0; if (x1 > E[y * 2 + 1]) E[y * 2 + 1] = x1;
+      u8* d = D + y * P; const f4 V = sp(vy), c0 = sp(vy * dy); f4 px = sp(x0 - ax) + ramp;
+      for (int x = x0; x <= x1; x += 4, px += sp(4)) { const f4 t = lim4((px * X4 + c0) * I4, zero, one), ex = px - t * X4, ey = V - t * Y4; near4(d + x, root4(ex * ex + ey * ey) * sp(16)); }
+    }
+  }
+  RGBF(cc, col); RGBF(ch, hcol); const f4 rc = sp(r + 0.5f), rh = sp(hr + 0.5f), a1 = sp(al), a0 = sp(hal);
+  for (int y = top; y <= bot; y++) {
+    const int x0 = E[y * 2], x1 = E[y * 2 + 1]; if (x0 > x1) continue; E[y * 2] = 1 << 29; E[y * 2 + 1] = -1; u8* d = D + y * P; int* o = out + y * W;
+    for (int x = x0; x <= x1; x += 4) {
+      u32* w = (u32*)(d + x); const u32 v = *w; if (v == 0xffffffffu) continue; *w = 0xffffffffu; const f4 q = tof((i4){ v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24 }) * sp(1 / 16.f); f4 k1 = lim4(rc - q, zero, one) * a1, k0 = lim4(rh - q, zero, one) * a0;
+      if (x + 4 > W) for (int j = W - x; j < 4; j++) k1[j] = k0[j] = 0; i4 p = *(const i4_u*)(o + x); if (hal > 0) p = wash4(p, ch, k0, 0); *(i4_u*)(o + x) = wash4(p, cc, k1, add);
+    }
+  }
+}
+/** Fills the closed outline given by n edges, anti-aliased by exact coverage. A: one row of scratch. */
+X(fills)(int* out, int W, int H, const float* S, int n, float* A, int col, float al, int add) {
+  float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f; for (int i = 0; i < n * 4; i += 2) { x0 = minf(x0, S[i]); x1 = maxf(x1, S[i]); y0 = minf(y0, S[i + 1]); y1 = maxf(y1, S[i + 1]); }
+  const int X0 = (int)clampf(x0, 0, W), X1 = (int)clampf(x1 + 1, 0, W), Y0 = (int)clampf(y0, 0, H), Y1 = (int)clampf(y1 + 1, 0, H), w = X1 - X0; if (w <= 0) return; RGBF(c, col);
+  for (int y = Y0; y < Y1; y++) {
+    for (int i = 0; i < w + 2; i++) A[i] = 0;
+    for (int i = 0; i < n; i++) {
+      const float* q = S + i * 4; const int up = q[1] > q[3]; const float xa = q[up * 2] - X0, ya = q[up * 2 + 1] - y, xb = q[2 - up * 2] - X0, yb = q[3 - up * 2] - y; if (yb <= 0 || ya >= 1 || yb - ya < 1e-6f) continue;
+      const float k = (xb - xa) / (yb - ya), t0 = maxf(ya, 0), t1 = minf(yb, 1), u = clampf(xa + (t0 - ya) * k, 0, w), v = clampf(xa + (t1 - ya) * k, 0, w), a = minf(u, v), b = maxf(u, v), d = (up ? -1 : 1) * (t1 - t0); const int i0 = (int)a, i1 = (int)b;
+      if (i0 == i1) { const float m = (a + b) * 0.5f - i0; A[i0] += d * (1 - m); A[i0 + 1] += d * m; }
+      else { const float s = 0.5f / (b - a); float was = 0; for (int j = i0; j <= i1; j++) { const float g = maxf(a, j) - a, h = minf(b, j + 1) - a, m = (h * h - g * g) * s + (j + 1 - a - h); A[j] += d * (m - was); was = m; } A[i1 + 1] += d * (1 - was); }
+    }
+    float sum = 0; int* o = out + y * W + X0;
+    for (int x = 0; x < w; x += 4) { f4 k = sp(0); for (int j = 0; j < 4 && x + j < w; j++) { sum += A[x + j]; k[j] = minf(absf(sum), 1) * al; } *(i4_u*)(o + x) = wash4(*(const i4_u*)(o + x), c, k, add); }
+  }
+}
+/** A premultiplied picture, pixel for pixel: letters, mostly. */
+X(stamp)(int* out, int W, int H, const int* tex, int pitch, int tw, int th, int x, int y, int mr, int mg, int mb, int ma) {
+  const int x0 = maxi(0, -x), x1 = mini(tw, W - x), y0 = maxi(0, -y), y1 = mini(th, H - y); if (x1 <= x0) return;
+  for (int r = y0; r < y1; r++) over(out + (y + r) * W + x + x0, tex + r * pitch + x0, x1 - x0, mr, mg, mb, ma);
+}
+/** First and last texel of every row that is not empty; first > last where none is. */
+X(spans)(const int* p, int w, int h, u16* s) { for (int y = 0; y < h; y++, p += w, s += 2) { int a = 0, b = w - 1; while (a < w && !p[a]) a++; while (b > a && !p[b]) b--; s[0] = a; s[1] = a < w ? b : 0; if (a >= w) s[0] = 1; } }
+/** Straight to premultiplied alpha. */
+X(premul)(int* p, int n) { for (int i = 0; i < n; i++) { const u32 v = p[i], a = v >> 24, k = a + (a >> 7); if (a != 255) p[i] = a ? (a << 24) | (((v & M) * k >> 8) & M) | (((v & 0xff00) * k >> 8) & 0xff00) : 0; } }
+#define TOI16(a, b) wasm_i16x8_narrow_i32x4(wasm_i32x4_trunc_sat_f32x4((v128_t)(a)), wasm_i32x4_trunc_sat_f32x4((v128_t)(b)))
+/** Edge tint for greyout, redout and canopy mist: nothing in the middle, `a` in the corners; or everywhere alike. T: scratch for two rows of the coarse grid. */
+X(veil)(int* out, int W, int H, int col, float a, int even, float* T) {
+  const int gw = ((W + 7) >> 3) + 1; float *A = T, *B = T + gw; RGBF(c, col); const f4 ramp = { 0, 0.125f, 0.25f, 0.375f };
+  for (int j = 0; j * 8 < H + 8; j++) {
+    float* t = A; A = B; B = t;
+    for (int i = 0; i < gw; i++) { const float x = i * 16.f / W - 1, y = j * 16.f / H - 1, k = clampf((sqrf(x * x + y * y) - 0.34f) * 1.2195f, 0, 1); B[i] = even ? a : a * k * k * (3 - 2 * k); }
+    if (j) for (int y = j * 8 - 8, e = mini(H, j * 8); y < e; y++) {
+      const float f = (y & 7) * 0.125f; int* o = out + y * W;
+      for (int i = 0; i + 1 < gw; i++) { const float p = A[i] + (B[i] - A[i]) * f, q = A[i + 1] + (B[i + 1] - A[i + 1]) * f; if (p + q < 0.006f) continue;
+#ifdef __wasm_simd128__
+        if (i * 8 + 8 <= W) {
+          const v128_t K = TOI16(sp(p * 256) + sp((q - p) * 256) * ramp, sp((p + q) * 128) + sp((q - p) * 256) * ramp), C = wasm_i16x8_make(col & 255, (col >> 8) & 255, (col >> 16) & 255, 255, col & 255, (col >> 8) & 255, (col >> 16) & 255, 255), n = wasm_i16x8_splat(256); int* t = o + i * 8;
+#define MIX(E, k) ({ const v128_t w_ = k; wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(E, wasm_i16x8_sub(n, w_)), wasm_i16x8_mul(C, w_)), 8); })
+          const v128_t a_ = wasm_v128_load(t), b_ = wasm_v128_load(t + 4);
+          wasm_v128_store(t, wasm_u8x16_narrow_i16x8(MIX(wasm_u16x8_extend_low_u8x16(a_), wasm_i16x8_shuffle(K, K, 0, 0, 0, 0, 1, 1, 1, 1)), MIX(wasm_u16x8_extend_high_u8x16(a_), wasm_i16x8_shuffle(K, K, 2, 2, 2, 2, 3, 3, 3, 3))));
+          wasm_v128_store(t + 4, wasm_u8x16_narrow_i16x8(MIX(wasm_u16x8_extend_low_u8x16(b_), wasm_i16x8_shuffle(K, K, 4, 4, 4, 4, 5, 5, 5, 5)), MIX(wasm_u16x8_extend_high_u8x16(b_), wasm_i16x8_shuffle(K, K, 6, 6, 6, 6, 7, 7, 7, 7)))); continue;
+        }
+#endif
+        const f4 k = sp(p) + sp(q - p) * ramp; const int x = i * 8; for (int h = 0; h < 8; h += 4) { f4 g = k + sp((q - p) * h * 0.125f); if (x + h >= W) break; if (x + h + 4 > W) for (int z = W - x - h; z < 4; z++) g[z] = 0; *(i4_u*)(o + x + h) = wash4(*(const i4_u*)(o + x + h), c, g, 0); } }
     }
   }
 }

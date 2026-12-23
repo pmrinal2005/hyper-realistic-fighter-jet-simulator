@@ -64,6 +64,8 @@ function occlusion(m: Mesh, vox: Uint8Array): Float32Array {
 export class JetRaster {
   readonly rects = new Float32Array(64 * RECT);
   images: ImageData[] = [];
+  /** The same pictures as bare premultiplied texels, when asked for that way. */
+  texels: ArrayBuffer[] = [];
   private n: Native; private b: Bump; private c: number; private m = new Map<number, Up>(); private env: number; private envB: number; private cm: number; private rm: number; private out: number; private tex: (number[] | null)[] = new Array(SLOTS).fill(null); private lod0 = Array.from({ length: SLOTS }, (_, q) => (q < BIG ? 0 : 1)); private blank: number[];
 
   constructor(plain = false) {
@@ -139,8 +141,8 @@ export class JetRaster {
   }
 
   /** Draws the jobs as seen in a VW x VH viewport, one image each, and returns how many are visible. */
-  draw(p: Float64Array, VW: number, VH: number, foc: number, jobs: Float32Array, n: number): number {
-    const { f32, i32, ex } = this.n, c = this.c, w4 = c >> 2, fo = w4 + FO; let cnt = 0; this.images = [];
+  draw(p: Float64Array, VW: number, VH: number, foc: number, jobs: Float32Array, n: number, bare = false): number {
+    const { f32, i32, ex } = this.n, c = this.c, w4 = c >> 2, fo = w4 + FO; let cnt = 0; this.images = []; this.texels = [];
     for (let i = 0; i < P.LI; i++) f32[fo + i] = p[i];
     f32[fo + F.JFOC] = foc; f32[fo + F.JCX] = VW * 0.5; f32[fo + F.JCY] = VH * 0.5;
     for (let q = 0; q < n && cnt < 64; q++) {
@@ -154,7 +156,8 @@ export class JetRaster {
       const X0 = Math.max(-MG, Math.floor(x0) - 1), X1 = Math.min(VW + MG, Math.ceil(x1) + 2), Y0 = Math.max(-MG, Math.floor(f32[B + 1]) - 1), Y1 = Math.min(VH + MG, Math.ceil(f32[B + 3]) + 2), w = X1 - X0, h = Y1 - Y0; if (w <= 0 || h <= 0 || w * h > AREA) continue;
       const S = w * h * 4 > SAMPLES ? 1 : 2;
       ex.jetfill(c, hide, X0, Y0, w, h, S); ex.jetlight(c, m.nv, X0 - 130, X1 + 130); ex.jetshade(c, VW, VH, X0, Y0, w, h, S, w, 0, 0);
-      const im = new ImageData(w, h); im.data.set(this.n.u8.subarray(this.out, this.out + w * h * 4)); this.images.push(im);
+      if (bare) { ex.premul(this.out, w * h); this.texels.push(this.n.u8.slice(this.out, this.out + w * h * 4).buffer as ArrayBuffer); }
+      else { const im = new ImageData(w, h); im.data.set(this.n.u8.subarray(this.out, this.out + w * h * 4)); this.images.push(im); }
       const t = cnt++ * RECT, R = this.rects; R[t] = jobs[o + J.TAG]; R[t + 1] = w; R[t + 2] = h; R[t + 3] = X0; R[t + 4] = Y0; R[t + 5] = f32[B + 4];
     }
     return cnt;

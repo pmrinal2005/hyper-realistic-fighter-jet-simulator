@@ -10,6 +10,8 @@
   --amber: #f59e0b;
   --red: #ef4444;
   --trim: #22d3ee;
+  /* room a notch, rounded corners or a home bar take from the screen */
+  --st: env(safe-area-inset-top, 0px); --sr: env(safe-area-inset-right, 0px); --sb: env(safe-area-inset-bottom, 0px); --sl: env(safe-area-inset-left, 0px);
   --mono: "B612 Mono", ui-monospace, Menlo, Consolas, monospace;
   --display: "Michroma", "Eurostile Extended", "Bank Gothic", "Arial Black", sans-serif;
 }
@@ -53,7 +55,7 @@ html, body { height: 100%; margin: 0; background: #05090d; overflow: hidden; }
 .load-bar i { display: block; height: 100%; background: var(--cyan); transform-origin: 0 0; transition: transform 0.35s ease-out; }
 
 /* ── main menu ─────────────────────────────────────────────────────────────── */
-.menu { position: absolute; inset: 0; display: grid; grid-template-columns: 80px minmax(0, 506px) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; gap: 12px; padding: 14px 16px 16px; pointer-events: none; }
+.menu { position: absolute; inset: var(--st) var(--sr) var(--sb) var(--sl); display: grid; grid-template-columns: 80px minmax(0, 506px) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; gap: 12px; padding: 14px 16px 16px; pointer-events: none; }
 .menu > * { pointer-events: auto; min-width: 0; min-height: 0; }
 .bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; }
 .bar h1 { font-size: 23px; text-shadow: 0 1px 10px rgba(0, 0, 0, 0.55); }
@@ -95,7 +97,7 @@ html, body { height: 100%; margin: 0; background: #05090d; overflow: hidden; }
 .p-root .seg button:last-child { border-radius: 0 4px 4px 0; border-right-width: 1px; }
 .p-root .seg button[aria-pressed="true"] { background-color: #dcebf4; border-color: #dcebf4; color: #0a141d; font-weight: 700; }
 .field { min-width: 0; }
-.field-h { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 5px; font-size: 11.5px; }
+.field-h { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; margin-bottom: 5px; font-size: 11.5px; }
 .field-h span { color: #c4d4de; white-space: nowrap; }
 .field-h em { color: var(--dim); font-style: normal; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
@@ -176,7 +178,7 @@ html, body { height: 100%; margin: 0; background: #05090d; overflow: hidden; }
 .where b { display: block; font: 400 13px/1.35 var(--display); } .where small { color: var(--dim); font-size: 11.5px; }
 .biomes { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
 .panel .biomes { flex: 1 1 170px; min-height: 170px; }
-.biome-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: 52px; gap: 5px; overflow-y: auto; min-height: 0; flex: 1; overscroll-behavior: contain; touch-action: pan-y; scrollbar-width: thin; scrollbar-color: rgba(150, 196, 220, 0.3) transparent; }
+.biome-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 136px), 1fr)); grid-auto-rows: 52px; gap: 5px; overflow-y: auto; min-height: 0; flex: 1; overscroll-behavior: contain; touch-action: pan-y; scrollbar-width: thin; scrollbar-color: rgba(150, 196, 220, 0.3) transparent; }
 .p-root .biome { position: relative; min-height: 0; padding: 0 8px 5px; display: flex; flex-direction: column; justify-content: flex-end; text-align: left; overflow: hidden; background: linear-gradient(180deg, rgba(4, 9, 14, 0) 8%, rgba(4, 9, 14, 0.84) 78%), linear-gradient(118deg, var(--a, #22303c) 46%, var(--b, #131c25) 54%); }
 .p-root .biome:hover:not(:disabled) { background-color: transparent; border-color: #fff; }
 .biome b { font-size: 11px; letter-spacing: -0.03em; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .biome small { font-size: 10px; line-height: 1.25; color: #c9d8e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -242,7 +244,7 @@ html, body { height: 100%; margin: 0; background: #05090d; overflow: hidden; }
 /* ── sizes ─────────────────────────────────────────────────────────────────── */
 @media (min-width: 1600px) and (min-height: 900px) { .menu { grid-template-columns: 88px minmax(0, 560px) minmax(0, 1fr); gap: 14px; padding: 18px 20px 20px; } .bar h1 { font-size: 27px; } .panel { padding: 17px; gap: 15px; } .shop { min-height: 150px; } .p-root .jets button { height: 82px; } .p-root .liveries button, .p-root .burners button { height: 74px; } .pause-l .biome-grid { max-height: 372px; } }
 @media (max-height: 800px) and (min-width: 721px) { .panel .biome-grid { grid-auto-rows: 42px; } }
-@media (max-width: 1080px) { .jets em { letter-spacing: -0.08em; font-size: 9px; } .cards b { white-space: normal; line-height: 1.2; } .hints { display: none; } .strip { left: 206px; right: 186px; } .count { gap: 4px 11px; padding: 7px 10px; font-size: 11px; } .count em { width: 36px; } .menu { grid-template-columns: 70px minmax(0, 460px) minmax(0, 1fr); } .pill.wide, .dock .opt { display: none; } }
+@media (max-width: 1080px) { .jets em { letter-spacing: -0.08em; font-size: 9px; } .cards b, .cards em { white-space: normal; line-height: 1.2; } .hints { display: none; } .strip { left: 206px; right: 186px; } .count { gap: 4px 11px; padding: 7px 10px; font-size: 11px; } .count em { width: 36px; } .menu { grid-template-columns: 70px minmax(0, 460px) minmax(0, 1fr); } .pill.wide, .dock .opt { display: none; } }
 @media (pointer: coarse) {
   .p-map { width: 116px; height: 116px; } .p-map.cock { width: 92px; height: 92px; } .hints { display: none; }
   .strip { top: 12px; bottom: auto; left: 12px; right: auto; align-items: flex-start; }
@@ -271,9 +273,10 @@ html, body { height: 100%; margin: 0; background: #05090d; overflow: hidden; }
 /* phone on its side */
 @media (max-height: 500px) and (min-width: 541px) {
   .menu { grid-template-columns: 54px minmax(0, 54%) minmax(0, 1fr); gap: 7px; padding: 8px 10px; } .bar h1 { font-size: 16px; } .p-root .rail button { height: auto; flex: 1; } .rail span, .pills { display: none; }
-  .plaque { padding: 4px 10px; } .plaque b { font-size: 12px; } .plaque small { display: none; } .dock { padding: 5px 7px; } .p-root .sum { min-height: 34px; } .p-root .dock .launch { min-height: 38px; } .p-root .icon, .p-root .bar .seg button { min-height: 32px; }
+  .plaque { padding: 4px 10px; } .plaque b { font-size: 12px; } .plaque small { display: none; } .dock { padding: 5px 7px; } .p-root .sum { min-height: 34px; gap: 7px; padding: 0 8px 0 4px; } .sum b { font-size: 11px; letter-spacing: -0.04em; } .sum small { font-size: 10px; letter-spacing: -0.05em; } .p-root .dock .launch { min-height: 38px; } .p-root .icon, .p-root .bar .seg button { min-height: 32px; }
   .panel .biomes { flex: none; } .panel .biome-grid { overflow: visible; } .pause-l .biome-grid { max-height: 210px; } .p-root .cells button { font-size: 9px; letter-spacing: -0.05em; } .p-root .pause-r .seg button { padding: 0 5px; font-size: 10.5px; } .pause-l .biome-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .chips { flex-wrap: wrap; } .panel .biome b { font-size: 10px; } .cards b { white-space: normal; font-size: 11.5px; line-height: 1.2; }
 }
 @media (max-height: 500px) and (max-width: 720px) { .p-root .jets button { flex-direction: column; justify-content: center; height: 84px; gap: 2px; padding: 0 2px; text-align: center; letter-spacing: -0.02em; } .jets em { display: none; } }
 @media (pointer: coarse) { .p-root .cells button { padding: 0 1px; font-size: 9px; letter-spacing: -0.06em; } }
+.badge, .strip { margin: var(--st) 0 0 var(--sl); } .top, .feed { margin: var(--st) var(--sr) 0 0; } .touch, .guns { margin: 0 var(--sr) var(--sb) 0; } .p-map { margin: 0 0 var(--sb) var(--sl); } .pause, .modal { box-sizing: border-box; border: solid transparent; border-width: var(--st) var(--sr) var(--sb) var(--sl); }
 @media (prefers-reduced-motion: reduce) { .p-root * { transition: none !important; } }

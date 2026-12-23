@@ -11,6 +11,8 @@ type P = { ui: Ui; eng: Engine };
 const TABS = [["sortie", "Sortie"], ["hangar", "Hangar"], ["brief", "Briefing"]] as const;
 const VIEWS = ["Orbit", "Nose", "Top", "Exhaust"], SHOPS = ["Livery", "Accent & glass", "Burner", "Loadout", "Callsign"];
 const rgb = (c: number[]) => `rgb(${c.map((v) => Math.round(Math.min(1, v) * 255)).join(" ")})`;
+/** One word for the weather, where there is room for no more. */
+const sky = (s: Settings) => (s.weather < 0 ? "Auto" : ["Clear", "Cumulus", "Mist", "Rain", "Storm", "Snow"][s.weather]);
 const wx = (s: Settings) => (s.weather < 0 ? "Auto weather" : WEATHERS[s.weather].name), tod = (s: Settings) => (s.time < 0 ? "Auto clock" : TIMES[s.time].name);
 
 export function Menu({ ui, eng }: P) {
@@ -42,7 +44,7 @@ export function Menu({ ui, eng }: P) {
       </div>
       <footer className="dock glass" data-frost="8">
         <button type="button" className="sum" onClick={() => setTab(1)}><Silhouette jet={s.kit.jet} s={38} /><span><b>{jet.code} {jet.name}</b><small>{LIVERIES[s.kit.livery].short} · {SPECS[s.kit.spec].short}</small></span></button>
-        <button type="button" className="sum" onClick={() => setTab(2)}><i className="sw" style={{ background: `linear-gradient(135deg, ${BIOME[ui.here].sw[0]}, ${BIOME[ui.here].sw[1]})` }} /><span><b>{s.region < 0 ? "Random biome" : BIOME[ui.here].short}</b><small>{wx(s)} · {tod(s)}</small></span></button>
+        <button type="button" className="sum" onClick={() => setTab(2)}><i className="sw" style={{ background: `linear-gradient(135deg, ${BIOME[ui.here].sw[0]}, ${BIOME[ui.here].sw[1]})` }} /><span><b>{s.region < 0 ? "Random biome" : BIOME[ui.here].short}</b><small>{sky(s)} · {tod(s)}</small></span></button>
         <button type="button" className="sum opt" onClick={() => setTab(ui.room ? 0 : 2)}><span><b>{ui.room ? `Room ${ui.room}` : s.bots ? `${s.bots} ${["rookie", "veteran", "ace"][s.skill]} ${s.bots > 1 ? "bots" : "bot"}` : "Free flight"}</b><small>{ui.room ? `${ui.count} in the lobby` : s.gcas ? "Auto-GCAS assist" : "Realistic crash"}</small></span></button>
         <button type="button" className="launch" disabled={busy} onClick={() => eng.launch()}>Launch sortie</button>
       </footer>

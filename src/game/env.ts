@@ -153,7 +153,7 @@ export class Env {
     // a camera balanced for daylight sees open shade as cool, not as blue: pull the fill towards its own brightness
     const am = lum(p.subarray(P.AM, P.AM + 3)); for (let k = 0; k < 3; k++) p[P.AM + k] = (p[P.AM + k] + (am * [1.02, 1, 1.04][k] - p[P.AM + k]) * 0.46 * day) * (1 + 0.2 * day);
     const hz = w.haze * (0.6 + this.humidity * 0.8);
-    p[P.FR] = 5.2e-6; p[P.FR + 1] = 11.5e-6; p[P.FR + 2] = 25e-6;
+    p[P.FR] = 5.8e-6; p[P.FR + 1] = 12.9e-6; p[P.FR + 2] = 29e-6; // Rayleigh scattering of clear air: distance turns blue
     p[P.FM] = 9e-6 * hz; const vm = blend(bm, BF.MIST) * (1 - 0.6 * Math.min(1, w.wind / 14)), wm = 4.2e-4 * w.mist + 0.6e-4 * w.rain + 1.1e-4 * w.snow; p[P.MI] = wm + vm; p[P.MH] = (wm * (230 + 420 * (w.rain + w.snow)) + vm * blend(bm, BF.MISTH)) / (wm + vm + 1e-12) || 230;
     p[P.EX] = ex; p[P.TM] = this.clock; p[P.NI] = smooth(1.5 * DEG, -7 * DEG, sun.el);
     p[P.WE] = w.wet; p[P.WI] = clamp(w.wind / 18, 0.1, 1);
@@ -164,7 +164,7 @@ export class Env {
     p[P.MN] = moon ? 1 : 0; p[P.SA] = ((this.tod + this.clock * 0.0002) * 15 * DEG) % (Math.PI * 2); p[P.OC] = oc;
     p[P.HH] = blend(bm, BF.SHIM) * smooth(12 * DEG, 40 * DEG, sun.el) * (1 - over) * 1.1;
     p[P.EM] = p[P.NI] > 0.03 || this.biome[6] > 0.01 ? 1 : 0;
-    const gl = blend(bm, BF.GLOW); p[P.SAT] = 1.2 - 0.1 * over; p[P.AU] = blend(bm, BF.AUR) * smooth(-5 * DEG, -11 * DEG, sun.el) * Math.min(3, ex * 0.24) * 0.5; p[P.AUT] = this.clock; p[P.LVG] = gl * (0.03 + 0.22 * p[P.NI]) * smooth(9000, 1500, camY);
+    const gl = blend(bm, BF.GLOW); p[P.SAT] = 1.09 - 0.05 * over; p[P.AU] = blend(bm, BF.AUR) * smooth(-5 * DEG, -11 * DEG, sun.el) * Math.min(3, ex * 0.24) * 0.5; p[P.AUT] = this.clock; p[P.LVG] = gl * (0.03 + 0.22 * p[P.NI]) * smooth(9000, 1500, camY);
     // sea colour below the camera, for reflections on aircraft bellies
     for (let k = 0; k < 3; k++) p[P.DP + k] = blend(bm, BF.SR + k);
   }

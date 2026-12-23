@@ -19,8 +19,8 @@ const own = (...a: Arr[]) => a.map((x) => x.buffer as ArrayBuffer);
 export interface PassMsg { k: "p"; job: PassJob; lut: Float32Array | null; buf: ArrayBuffer | null }
 export interface PassReply { k: "d"; id: number; i: number; share: Share }
 /** Draw aircraft for a VW x VH view. */
-export interface JetMsg { k: "j"; id: number; p: Float64Array; VW: number; VH: number; foc: number; jobs: Float32Array; n: number; lut: Float32Array | null; ground: number[] | null }
-export interface JetReply { k: "j"; id: number; rects: Float32Array; n: number; art: (ImageBitmap | ImageData)[]; ms: number }
+export interface JetMsg { k: "j"; id: number; p: Float64Array; VW: number; VH: number; foc: number; jobs: Float32Array; n: number; lut: Float32Array | null; ground: number[] | null; /** Send texels instead of images. */ bare: boolean }
+export interface JetReply { k: "j"; id: number; rects: Float32Array; n: number; art: (ImageBitmap | ImageData)[]; texels: ArrayBuffer[]; ms: number }
 export interface SkyMsg { k: "y"; job: SkyJob }
 export interface SkyReply { k: "y"; meta: SkyMeta | null; ms: number }
 
@@ -29,14 +29,19 @@ const SLICE = 3;
 let strip: Strip | null = null, sky: Sky | null = null, ras: JetRaster | null = null, told = false, skyPeers: MessagePort[] = [], skyLit = false, pass: PassMsg | null = null, jets: JetMsg | null = null, queued = false, turn = 0, lut: Float32Array | null = null, envAt = -1e9, plain = false;
 const chan = new MessageChannel(), tint = new Float32Array([0.05, 0.06, 0.05]);
 let rest = 0; const nap = typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+/** Raised by the page while it works on a frame. Where cores are few we run on the very one it needs, so we step aside. */
+let gate: Int32Array | null = null;
+const held = (): boolean => gate !== null && Atomics.load(gate, 0) === 1;
 const pump = (): void => { if (!queued) { queued = true; chan.port2.postMessage(0); } };
 chan.port1.onmessage = () => {
   // step aside while the browser puts the finished frame on screen: on two cores it needs one of them for a moment
+  // looking again every millisecond costs us little; being woken would cost the page a system call in every frame
+  for (let i = 0; i < 7 && held(); i++) Atomics.wait(gate!, 0, 1, 1);
   if (rest > 0) { const ms = Math.min(4, rest); rest = 0; if (nap) Atomics.wait(nap, 0, 0, ms); }
   queued = false; const until = performance.now() + SLICE;
   if (jets) { const m = jets; jets = null; drawJets(m); }
-  else if (strip?.busy && (!sky?.busy || turn++ % 3 > 0)) { if (strip.step(until)) { const m = pass!, share = strip.finish(m.buf); pass = null; g.postMessage({ k: "d", id: m.job.id, i: m.job.i, share } satisfies PassReply, [share.buf, share.bins.d.buffer as ArrayBuffer]); } }
-  else if (sky?.busy) { const meta = sky.step(until); if (meta) skyDone(meta); }
+  else if (strip?.busy && (!sky?.busy || turn++ % 3 > 0)) { if (strip.step(until, held)) { const m = pass!, share = strip.finish(m.buf); pass = null; g.postMessage({ k: "d", id: m.job.id, i: m.job.i, share } satisfies PassReply, [share.buf, share.bins.d.buffer as ArrayBuffer]); } }
+  else if (sky?.busy) { const meta = sky.step(until, held); if (meta) skyDone(meta); }
   if (jets || strip?.busy || sky?.busy) pump();
 };
 function skyDone(meta: SkyMeta): void {
@@ -50,8 +55,9 @@ function skyDone(meta: SkyMeta): void {
 function drawJets(m: JetMsg): void {
   const t0 = performance.now(); ras ??= new JetRaster(plain); if (m.lut) { lut = m.lut; envAt = -1e9; }
   if (lut && t0 - envAt > 350) { envAt = t0; if (m.ground) tint.set(m.ground); ras.setEnv(lut, m.p, tint); }
-  const n = lut ? ras.draw(m.p, m.VW, m.VH, m.foc, m.jobs, m.n) : 0, rects = ras.rects.slice(0, n * RECT), out = ras.images.slice(0, n), ms = performance.now() - t0;
-  const send = (art: (ImageBitmap | ImageData)[]) => g.postMessage({ k: "j", id: m.id, rects, n, art, ms } satisfies JetReply, art.filter((a): a is ImageBitmap => typeof ImageBitmap !== "undefined" && a instanceof ImageBitmap));
+  const n = lut ? ras.draw(m.p, m.VW, m.VH, m.foc, m.jobs, m.n, m.bare) : 0, rects = ras.rects.slice(0, n * RECT), out = ras.images.slice(0, n), ms = performance.now() - t0;
+  const send = (art: (ImageBitmap | ImageData)[]) => g.postMessage({ k: "j", id: m.id, rects, n, art, texels: [], ms } satisfies JetReply, art.filter((a): a is ImageBitmap => typeof ImageBitmap !== "undefined" && a instanceof ImageBitmap));
+  if (m.bare) { const texels = ras.texels; g.postMessage({ k: "j", id: m.id, rects, n, art: [], texels, ms } satisfies JetReply, texels); return; }
   if (typeof createImageBitmap === "function") Promise.all(out.map((i) => createImageBitmap(i))).then(send, () => send(out)); else send(out);
 }
 
@@ -89,7 +95,7 @@ function handle(m: Req): void {
   switch (m.k) {
     case "role": {
       // a strip renderer, the sky, or both in one memory; without a shared memory the sky hands copies to `ports`
-      plain = m.plain === true; const i = m.i as number, n = m.n as number;
+      plain = m.plain === true; gate = (m.gate as Int32Array | null | undefined) ?? null; const i = m.i as number, n = m.n as number;
       if (i >= 0) strip = new Strip(mem, mem ? i : 0, plain); if (m.sky) { sky = new Sky(mem ?? strip?.n.mem ?? null, mem ? n : 1, plain); skyPeers = (m.ports as MessagePort[] | undefined) ?? []; }
       return reply({ simd: (strip ?? sky!).n.simd });
     }

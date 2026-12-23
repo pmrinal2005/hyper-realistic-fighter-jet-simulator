@@ -367,18 +367,39 @@ export class Sim {
     return h;
   }
 
-  /** Predicts the recovery trajectory and drives PULL UP and Auto-GCAS. */
+  /**
+   * Lowest clearance on the way out, if a pull of `a` m/s² starts `delay` seconds from now: the jet flies an arc
+   * through the real terrain ahead, and past its wing tips. Unlike a constant upward push this holds in steep dives too,
+   * where most of the lift only bends the path towards the horizon at first.
+   */
+  private wayOut(delay: number, a: number, V: number): number {
+    const v = this.vel, u = this.u, x = this.pos[0], z = this.pos[2], h = Math.hypot(v[0], v[2]); let hx = v[0], hz = v[2], g = Math.atan2(v[1], h), y = this.pos[1], s = 0, low = 1e9;
+    if (h < V * 0.2) { hx += u[0] * V * 0.2; hz += u[2] * V * 0.2; } // straight down, it comes out towards whatever the canopy faces
+    const l = 1 / (Math.hypot(hx, hz) || 1); hx *= l; hz *= l;
+    for (let t = 0.1; t < 8; t += 0.1) {
+      if (t > delay) g = Math.min(1.3, g + ((a - G * Math.cos(g)) / V) * 0.1); s += Math.cos(g) * V * 0.1; y += Math.sin(g) * V * 0.1;
+      const X = x + hx * s, Z = z + hz * s, c = y - Math.max(this.ground(X, Z), this.ground(X - hz * 26, Z + hx * 26), this.ground(X + hz * 26, Z - hx * 26)); if (c < low) low = c; if (low < -90) break;
+    }
+    return low;
+  }
+  private out = 1e9; private outLate = 1e9; private room = 14;
+  /** Drives PULL UP, and Auto-GCAS when it is switched on. */
   private terrainWarning(dt: number, V: number, bank: number): void {
     const x = this.pos[0], y = this.pos[1], z = this.pos[2], vx = this.vel[0], vy = this.vel[1], vz = this.vel[2];
-    const roll = Math.max(0, Math.abs(bank) - 0.5) / 3.8;
-    let act = 1e9, warn = 1e9;
-    for (let t = 0.25; t <= 6.5; t += 0.25) {
-      const g = this.ground(x + vx * t, z + vz * t), ta = Math.max(0, t - 0.4 - roll), tw = Math.max(0, t - 1.5 - roll);
-      act = Math.min(act, y + vy * t + 0.5 * 62 * ta * ta - g); warn = Math.min(warn, y + vy * t + 0.5 * 48 * tw * tw - g);
+    if (this.tick % 3 === 0) {
+      // what the wing can really give at this speed and height, less a margin for the time it takes to build up
+      this.air(y); const pf = this.pf, lift = (0.5 * this.rho * V * V * S * REF.CLA * pf[PF.CLA] * (pf[PF.SWEEP] > 0 ? 0.8 : 1) * pf[PF.AMAX]) / pf[PF.MASS], a = Math.min(pf[PF.GMAX] * smooth(60, 130, V) * G, lift) * 0.78, roll = Math.max(0, Math.abs(bank) - 0.5) / 3.4;
+      // the faster the ground comes closer, the more room is kept; level flight just above the waves is nobody's business
+      const now = this.ground(x, z); let top = now; for (let t = 0.5; t <= 3; t += 0.5) top = Math.max(top, this.ground(x + vx * t, z + vz * t));
+      this.room = clamp(16 + Math.max(0, (top - now) / 3 - vy) * 0.4, 16, 90); this.out = this.wayOut(0.4 + roll, a, V); this.outLate = this.wayOut(1.5 + roll, a * 0.85, V);
     }
-    void V;
-    this.pullUp = warn < 25 ? Math.min(1, this.pullUp + dt * 8) : Math.max(0, this.pullUp - dt * 4);
-    if (this.gcas && act < 34) this.gcasOn = 0.45; else if (this.gcasOn > 0) this.gcasOn -= dt;
+    this.pullUp = this.outLate < this.room * 0.6 ? Math.min(1, this.pullUp + dt * 8) : Math.max(0, this.pullUp - dt * 4);
+    if (!this.gcas) { this.gcasOn = 0; return; }
+    if (this.out < this.room) this.gcasOn = 0.4;
+    else if (this.gcasOn > 0) {
+      // controls are handed back only on a path that stays clear by itself
+      let low = 1e9; for (let t = 0.25; t <= 5; t += 0.25) low = Math.min(low, y + vy * t - this.ground(x + vx * t, z + vz * t)); this.gcasOn = low < 110 ? 0.4 : this.gcasOn - dt;
+    }
   }
 
   // ── aerodynamics ───────────────────────────────────────────────────────────

@@ -174,6 +174,9 @@ export class Strip {
       q.rB = rMin; this.rE = rMax; q.stride = (rMax - rMin + 12) & ~7;
       if ((nC <= 8380 && nC * q.stride < TX) || tries > 8) break;
     }
+    // Columns none of the predicted views looks into still get a few texels, spread over their whole height by the core:
+    // should the camera turn further than expected it finds blurred scenery there, never a black hole.
+    { let near = -1; for (let n = 0; n < q.nC; n++) { if (i32[hi + n] >= i32[lo + n]) { near = n; continue; } let k = near; if (k < 0) for (let m = n + 1; m < q.nC; m++) if (i32[hi + m] >= i32[lo + m] && i32[hi + m] - i32[lo + m] > 5) { k = m; break; } if (k < 0) break; const mid = (i32[lo + k] + i32[hi + k]) >> 1; i32[lo + n] = Math.max(q.rB, mid - 2); i32[hi + n] = Math.min(this.rE, mid + 2); } }
     q.x = p[0]; q.y = p[1]; q.z = p[2]; q.ds = (q.stride >> 2) + 3; q.fh = (q.stride + 7) >> 3; this.rl0 = Math.floor(q.rB / CS); this.NR = Math.ceil(this.rE / CS) + 2 - this.rl0; this.nL = pole ? q.nC / CS : Math.ceil(q.nC / CS) + 1;
     this.tables(j.sky);
     // ── coarse cells: row span and azimuth constants
@@ -227,7 +230,7 @@ export class Strip {
   }
 
   /** Advances the pass until `until` (performance.now time); true when our share has just been finished. */
-  step(until: number): boolean {
+  step(until: number, held: () => boolean = () => false): boolean {
     const j = this.job; if (!j) return false;
     const q = this.lay, a = this.a, ex = this.n.ex, p = this.p, o = a.c >> 2, t0 = performance.now(), dv = p[P.DV + 1], rad = 0.09 / Math.max(0.05, Math.sqrt(1 - Math.min(0.99, dv * dv))), sun = p[P.DC] > 0.01, dA = Math.atan2(p[P.DV], -p[P.DV + 2]); let left = true;
     while (left && this.at * BLOCK < q.nC) {
@@ -235,7 +238,7 @@ export class Strip {
       if (this.col < 0) { ex.cells(a.c, (c0 / this.CS) | 0, Math.min(this.nL, Math.ceil(c1 / this.CS) + 1)); if (q.pole && c1 === q.nC && c0 > 0) ex.cells(a.c, 0, 1); this.n.i32[o + I.LC] = this.local - c0; this.col = c0; }
       while (left && this.col < c1) {
         const c = this.col, near = sun && Math.abs(wrapPi(wrapPi((c + 4 + q.c0) / q.uS) - dA)) < rad + 8 / q.uS, e = Math.min(c1, c + (near ? 1 : 8));
-        ex.columns(a.c, c, e); if (near) this.disc(c); this.col = e; left = performance.now() < until;
+        ex.columns(a.c, c, e); if (near) this.disc(c); this.col = e; left = performance.now() < until && !held();
       }
       if (this.col >= c1) {
         const l = this.local, n = c1 - c0; if (this.ns) this.stars(c0, c1);
@@ -374,9 +377,9 @@ export class Sky {
     this.nb = nb; this.kb = 0; this.rb0 = rb0; this.nj = nj; this.nr = nr; this.na = na; this.j0 = j0; this.ug = ug; this.vg = vg; this.ms = performance.now() - t0;
   }
   /** Works until `until`; the description of the finished sky once it is done, else null. */
-  step(until: number): SkyMeta | null {
+  step(until: number, held: () => boolean = () => false): SkyMeta | null {
     const m = this.job; if (!m) return null; const { f32, i32, ex } = this.n, p = m.p, t0 = performance.now(), sp = this.span;
-    while (this.kb < this.nb) { const k = this.kb++; if (sp[k * 2 + 1] >= sp[k * 2]) ex.skyblocks(this.c, k, sp[k * 2] - this.rb0, sp[k * 2 + 1] - this.rb0); if (performance.now() >= until) { this.ms += performance.now() - t0; return null; } }
+    while (this.kb < this.nb) { const k = this.kb++; if (sp[k * 2 + 1] >= sp[k * 2]) ex.skyblocks(this.c, k, sp[k * 2] - this.rb0, sp[k * 2 + 1] - this.rb0); if (performance.now() >= until || held()) { this.ms += performance.now() - t0; return null; } }
     const b = MAP.sky[this.buf]; ex.skydilate(this.c, 0, this.nj, 0, this.nr);
     if (p[P.OW] > 0 || p[P.WE] > 0.05 || (this.gen & 3) === 1 || this.gen < 6) ex.mirror(this.c, 0, 128); else { const q = MAP.sky[(this.buf + MAP.sky.length - 1) % MAP.sky.length].rcl >> 2; f32.copyWithin(b.rcl >> 2, q, q + 128 * 14 * 4); }
     this.rays = i32[(this.c >> 2) + I.RAYS]; this.job = null; this.ms += performance.now() - t0;

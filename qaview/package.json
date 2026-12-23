@@ -1,0 +1,1 @@
+{"name":"qa","private":true,"type":"module","dependencies":{"ajv":"^8.20.0","ajv-draft-04":"^1.0.0","ajv-formats":"^3.0.1","esbuild":"^0.28.2","path-to-regexp":"^6.1.0","playwright":"^1.66.1","ws":"^8.23.4"}}

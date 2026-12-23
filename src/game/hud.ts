@@ -5,6 +5,7 @@ import { VIEW } from "./camera";
 import { FRIEND } from "./config";
 import { PF, TRIMS } from "./hangar";
 import { clamp, DEG, qrot, wrapD, wrapPi } from "./math";
+import type { Ink, Pen } from "./ink";
 import type { Proj } from "./proj";
 import { KIND, MF, MJ, MS, NM, ST, type Sim } from "./sim";
 
@@ -16,28 +17,31 @@ const G = "#8dffba", AMB = "#ffc552", RED = "#ff4a4a";
 export const tintOf = (sim: Sim, j: number): string => (j > 0 && sim.team[j] === 0 ? FRIEND : TRIMS[sim.kits[j].trim].hex);
 
 export interface HudIn {
-  c: CanvasRenderingContext2D; sim: Sim; proj: Proj; VW: number; VH: number; dpr: number; view: number; time: number; /** Device pixels at each side that belong to touch buttons. */ side: number;
+  /** The canvas, or null when the symbols go into the software renderer's picture through `ink`. */
+  cv: CanvasRenderingContext2D | null; ink: Ink | null; sim: Sim; proj: Proj; VW: number; VH: number; dpr: number; view: number; time: number; /** Device pixels at each side that belong to touch buttons. */ side: number;
   /** Steering cursor in device pixels, or null on touch. */
   cur: { x: number; y: number } | null;
   note: string; noteT: number;
   /** Height at the top edge taken by the page's own controls, device pixels. */
   top: number;
+  /** Parts of the screen that belong to the page's controls, device pixels: left, top, right, bottom. No numeral is drawn there. */
+  keep: number[][];
   hidden: (sx: number, sy: number, hd: number) => boolean;
 }
 
 export class Hud {
   private u = 1;
-  private c!: CanvasRenderingContext2D;
+  private c!: Pen; private cv: CanvasRenderingContext2D | null = null; private pen: Ink | null = null;
   private t = new Float64Array(9);
 
   private ink(col: string, w: number): void {
-    const c = this.c;
+    if (this.pen) { this.pen.duo(col, w, 2.3 * this.u); return; } const c = this.c;
     c.strokeStyle = "rgba(0,14,10,.5)"; c.lineWidth = w + 2.3 * this.u; c.stroke();
     c.strokeStyle = col; c.lineWidth = w; c.stroke();
   }
   /** Text with a soft shadow. Strings that keep coming back are drawn once and then copied, which is several times cheaper. */
   private txt(s: string, x: number, y: number, col: string): void {
-    const c = this.c, al = c.textAlign, key = s + c.font + col; let e = this.words.get(key);
+    if (this.pen) { this.pen.word(s, x, y, col, 3.2 * this.u); return; } const c = this.cv!, al = c.textAlign, key = s + c.font + col; let e = this.words.get(key);
     if (!e) { if (this.words.size > 420) this.words.clear(); this.words.set(key, (e = { n: 0, cv: null, w: 0, h: 0 })); }
     if (!e.cv && ++e.n > 5) {
       const px = parseInt(/(\d+)px/.exec(c.font)?.[1] ?? "12"), w = Math.ceil(c.measureText(s).width) + 6, h = Math.ceil(px * 1.5) + 4, cv = canvas(w, h), g = ctx2d(cv); g.font = c.font; g.textBaseline = "middle"; g.textAlign = "left";
@@ -50,12 +54,13 @@ export class Hud {
   private font(px: number, w = 400): void { this.c.font = `${w} ${Math.round(px * this.u)}px ${MONO}`; }
 
   draw(h: HudIn): void {
-    const c = (this.c = h.c), { VW, VH } = h;
+    const c = (this.c = h.ink ?? h.cv!), { VW, VH } = h; this.pen = h.ink; this.cv = h.cv;
     this.u = clamp(Math.min(VW / h.dpr / 1180, VH / h.dpr / 560), 0.72, 1.35) * h.dpr;
     c.save();
     c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(0, 0, VW, VH); c.clip();
     c.lineCap = "round"; c.lineJoin = "round"; c.textBaseline = "middle"; c.globalAlpha = 1;
     if (h.sim.st[0] === ST.FLY) {
+      const u = this.u, cx = VW / 2, cy = VH / 2, dx = this.reach(h), ty = 44 * u + h.top; this.no = [...h.keep, [cx - 134 * u, ty - 20 * u, cx + 134 * u, ty + 18 * u], [cx - dx - 44 * u, cy - 30 * u, cx - dx + 44 * u, cy + 64 * u], [cx + dx - 44 * u, cy - 30 * u, cx + dx + 44 * u, cy + 64 * u]];
       if (h.view !== VIEW.TOP) this.ladder(h);
       this.readouts(h); this.targets(h); this.gun(h); this.cursor(h);
     }
@@ -63,6 +68,9 @@ export class Hud {
     c.restore();
   }
 
+  private no: number[][] = [];
+  /** Is there room for a small label at x, y? */
+  private free(x: number, y: number): boolean { const a = 12 * this.u, b = 9 * this.u; for (const r of this.no) if (x + a > r[0] && x - a < r[2] && y + b > r[1] && y - b < r[3]) return false; return true; }
   private ladder(h: HudIn): void {
     const { sim, proj: q, VW, VH } = h, c = this.c, u = this.u, v = sim.vel, V = Math.max(30, sim.tas[0]), full = h.view === VIEW.COCKPIT, az = Math.atan2(v[0], -v[2]), lim = full ? 0.42 : 0.3;
     const at = (a: number, e: number) => q.rel(Math.sin(a) * Math.cos(e), Math.sin(e), -Math.cos(a) * Math.cos(e)) && q.z > 0.2;
@@ -76,8 +84,9 @@ export class Hud {
           if (!at(az + gap * s, E)) continue;
           const x = q.sx, y = q.sy; if (!at(az + len * s, E)) continue;
           const X = q.sx, Y = q.sy, l = Math.hypot(X - x, Y - y) || 1, tx = (-(Y - y) / l) * s, ty = ((X - x) / l) * s, d = e === 0 ? 0 : 6 * u * (e > 0 ? 1 : -1);
+          const lx = X + ((X - x) / l) * 14 * u, ly = Y + ((Y - y) / l) * 14 * u; if (e && !this.free(lx, ly)) continue;
           c.moveTo(x, y); c.lineTo(X, Y); if (d) c.lineTo(X + tx * d, Y + ty * d);
-          if (e) this.txt(String(Math.abs(e)), X + ((X - x) / l) * 14 * u, Y + ((Y - y) / l) * 14 * u, G);
+          if (e) this.txt(String(Math.abs(e)), lx, ly, G);
         }
       }
       this.ink(G, 1.25 * u);
@@ -92,15 +101,17 @@ export class Hud {
     if (full && q.rel(this.t[0], this.t[1], this.t[2])) { const x = q.sx, y = q.sy, w = 5 * u; c.beginPath(); c.moveTo(x - w * 2.4, y); c.lineTo(x - w * 1.2, y); c.lineTo(x - w * 0.6, y + w); c.lineTo(x, y); c.lineTo(x + w * 0.6, y + w); c.lineTo(x + w * 1.2, y); c.lineTo(x + w * 2.4, y); this.ink(G, 1.3 * u); }
   }
 
+  /** How far speed and altitude stand from the centre. */
+  private reach(h: HudIn): number { return Math.min(h.VW * 0.36, 300 * this.u, h.VW / 2 - h.side); }
   private readouts(h: HudIn): void {
-    const { sim, VW, VH } = h, c = this.c, u = this.u, cx = VW / 2, cy = VH / 2, dx = Math.min(VW * 0.36, 300 * u, VW / 2 - h.side), v = sim.vel, hdg = ((Math.atan2(v[0], -v[2]) / DEG) + 360) % 360;
+    const { sim, VW, VH } = h, c = this.c, u = this.u, cx = VW / 2, cy = VH / 2, dx = this.reach(h), v = sim.vel, hdg = ((Math.atan2(v[0], -v[2]) / DEG) + 360) % 360;
     // heading tape
     const ty = 44 * u + h.top, pp = 4.1 * u; c.textAlign = "center"; this.font(11); c.globalAlpha = 0.95;
     c.beginPath();
     for (let d = Math.ceil((hdg - 30) / 5) * 5; d <= hdg + 30; d += 5) {
       const x = cx + (d - hdg) * pp, m = ((d % 360) + 360) % 360, big = d % 10 === 0;
       c.moveTo(x, ty); c.lineTo(x, ty + (big ? 8 : 4) * u);
-      if (big && Math.abs(d - hdg) > 4) this.txt(m === 0 ? "N" : m === 90 ? "E" : m === 180 ? "S" : m === 270 ? "W" : String(m / 10).padStart(2, "0"), x, ty - 8 * u, G);
+      if (big && Math.abs(d - hdg) > 6.4) this.txt(m === 0 ? "N" : m === 90 ? "E" : m === 180 ? "S" : m === 270 ? "W" : String(m / 10).padStart(2, "0"), x, ty - 8 * u, G);
     }
     c.moveTo(cx - 5 * u, ty + 15 * u); c.lineTo(cx, ty + 9 * u); c.lineTo(cx + 5 * u, ty + 15 * u); this.ink(G, 1.2 * u);
     this.font(14, 700); this.txt(String(Math.round(hdg) % 360).padStart(3, "0"), cx, ty - 9 * u, G);

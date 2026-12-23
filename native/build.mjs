@@ -1,19 +1,49 @@
 // Rebuilds src/game/native.gen.ts from patrol.c. Only needed after editing the C
 // source; the generated file is committed, so building and deploying the site
-// never requires a compiler.
-//   apt-get install clang lld && node native/build.mjs
-// Without root, `pip install ziglang` brings the same tools: put wrappers for
-// `zig clang` and `zig wasm-ld` on the PATH under the names clang and wasm-ld.
+// never requires a compiler (`npm run build` does not come here).
+//
+//   apt-get install clang lld   && node native/build.mjs
+//   pip install ziglang         && node native/build.mjs      (no root needed)
+//
+// Whatever is found first is used: $ZIG, clang + wasm-ld on the PATH, zig on the
+// PATH, or the ziglang module of any python3 on the PATH.
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const here = dirname(fileURLToPath(import.meta.url)), src = join(here, "patrol.c"), obj = join(here, "patrol.o"), tmp = join(here, "patrol.wasm"), out = join(here, "../src/game/native.gen.ts");
-const cc = ["--target=wasm32", "-O3", "-ffast-math", "-fno-math-errno", "-ffreestanding", "-fno-builtin", "-mmutable-globals", "-Wall", "-Wno-psabi", "-Wno-unused-function", "-Wno-unused-variable", "-c"];
+const here = dirname(fileURLToPath(import.meta.url)), src = join(here, "patrol.c"), out = join(here, "../src/game/native.gen.ts");
+const tryRun = (cmd, args) => { try { return execFileSync(cmd, args, { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }).trim(); } catch { return null; } };
+
+/** Compiler and linker as [command, leading arguments]. */
+function toolchain(cache) {
+  const zig = (bin) => {
+    // `zig clang` is the bare driver: it has to be told where its own headers are
+    const lib = [join(dirname(bin), "lib"), join(dirname(bin), "../lib/zig"), join(dirname(bin), "../lib")].find((d) => existsSync(join(d, "include/wasm_simd128.h")));
+    if (!lib) return null;
+    process.env.ZIG_GLOBAL_CACHE_DIR ??= cache; process.env.ZIG_LOCAL_CACHE_DIR ??= cache;
+    return { name: `zig ${tryRun(bin, ["version"])}`, cc: [bin, ["clang", "-nostdinc", "-isystem", join(lib, "include")]], ld: [bin, ["wasm-ld"]] };
+  };
+  if (process.env.ZIG) { const t = zig(process.env.ZIG); if (t) return t; }
+  if (tryRun("clang", ["--version"]) && tryRun("wasm-ld", ["--version"]) && /wasm32/.test(tryRun("clang", ["--print-targets"]) ?? "")) return { name: tryRun("clang", ["--version"]).split("\n")[0], cc: ["clang", []], ld: ["wasm-ld", []] };
+  const path = tryRun("which", ["zig"]); if (path) { const t = zig(path); if (t) return t; }
+  const mod = tryRun("python3", ["-c", "import ziglang, os; print(os.path.dirname(ziglang.__file__))"]); if (mod) { const t = zig(join(mod, "zig")); if (t) return t; }
+  throw new Error("No WebAssembly compiler found. Install clang and lld, or run `pip install ziglang`.");
+}
+
+const work = mkdtempSync(join(tmpdir(), "patrol-")), obj = join(work, "patrol.o"), wasm = join(work, "patrol.wasm");
+const cc = ["--target=wasm32", "-O3", "-ffast-math", "-fno-math-errno", "-ffreestanding", "-fno-builtin", "-mmutable-globals", "-Wall", "-Wno-psabi", "-Wno-unused-function", "-Wno-unused-variable", ...(process.env.CFLAGS?.split(" ").filter(Boolean) ?? []), "-c"];
 const ld = ["--no-entry", "--import-memory", "--max-memory=1073741824", "--export=__stack_pointer", "--strip-all", "-z", "stack-size=32768"];
-const build = (flags) => { execFileSync("clang", [...cc, ...flags, "-o", obj, src], { stdio: "inherit" }); execFileSync("wasm-ld", [...ld, "-o", tmp, obj], { stdio: "inherit" }); const b = readFileSync(tmp); rmSync(tmp); rmSync(obj); return b; };
-const simd = build(["-msimd128", "-mnontrapping-fptoint", "-mbulk-memory", "-msign-ext"]), scalar = build([]);
+let simd, scalar;
+try {
+  const tool = toolchain(join(work, "cache")), run = ([cmd, lead], args) => execFileSync(cmd, [...lead, ...args], { stdio: "inherit" });
+  const build = (flags) => { run(tool.cc, [...cc, ...flags, "-o", obj, src]); run(tool.ld, [...ld, "-o", wasm, obj]); return readFileSync(wasm); };
+  console.log(`using ${tool.name}`);
+  // the scalar build is for engines without SIMD: nothing newer than the first WebAssembly release may slip into it
+  simd = build(["-msimd128", "-mnontrapping-fptoint", "-mbulk-memory", "-msign-ext"]); scalar = build(["-mcpu=mvp", "-mmutable-globals", "-msign-ext"]);
+} finally { rmSync(work, { recursive: true, force: true }); }
+for (const [name, b] of [["simd", simd], ["scalar", scalar]]) if (!WebAssembly.validate(b)) throw new Error(`${name} module does not validate`);
 
 const slots = { I: {}, F: {}, J: {} };
 for (const m of readFileSync(src, "utf8").matchAll(/^#define ([IFJ])_(\w+) (\d+)$/gm)) slots[m[1]][m[2]] = Number(m[3]);

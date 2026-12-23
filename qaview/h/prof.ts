@@ -1,0 +1,2 @@
+import { D, cam, pass, P } from "./lib"; const out:string[]=[]; 
+for (const reg of [14,6,0,4,7]) for (const dy of [260,1200]) { const x=D.spawn[reg*2],z=D.spawn[reg*2+1],y=Math.max(30,D.height[(((z/24)|0)&2047)*2048+(((x/24)|0)&2047)]/16-420)+dy; let b=1e9,tx=0; for(let i=0;i<7;i++){ const r=pass(cam(x+i*20,y,z,0.6,-0.08)); if(i>1)b=Math.min(b,r.ms); tx=r.tx; } out.push(`${reg}/${dy}: ${b.toFixed(0)}ms ${(b*1e6/tx).toFixed(0)}ns/tx`); } console.log(out.join("  "));

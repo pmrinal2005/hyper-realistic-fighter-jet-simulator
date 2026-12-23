@@ -6,6 +6,7 @@ import { PF } from "./hangar";
 import { FT, KT, MONO, tintOf } from "./hud";
 import { clamp, DEG, wrapD } from "./math";
 import { MF, MJ, MS, NM, ST, type Sim } from "./sim";
+import type { Viewer } from "./viewer";
 
 interface Dial { k: string; x: number; y: number; r: number }
 const A0 = -2.45, A1 = 2.45;
@@ -149,12 +150,26 @@ export class Panel {
 
   /** `baked`: the painted parts are already in the picture. */
   draw(c: CanvasRenderingContext2D, sim: Sim, time: number, tod: number, slide: number, flash: number, baked = false): void {
-    const { VW, VH, top, r, dpr } = this, ph = VH - top, off = (1 - slide) * ph * 1.12, v = sim.vel;
+    const { VW, VH, top, r } = this, ph = VH - top, off = (1 - slide) * ph * 1.12;
     c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = slide; c.globalCompositeOperation = "source-over";
     if (!baked) this.arch(c);
     if (flash > 0.1) { c.globalAlpha = Math.min(0.3, flash * 0.12) * slide; c.fillStyle = "#cfdcff"; c.fillRect(0, 0, VW, top); c.globalAlpha = slide; }
     c.translate(0, off); c.textAlign = "center"; c.textBaseline = "middle"; c.lineCap = "round";
-    const D = (k: string) => this.d.get(k), cream = this.night > 0.25 ? "#ffd9a8" : "#f3f0e6";
+    const cream = this.night > 0.25 ? "#ffd9a8" : "#f3f0e6";
+    for (const k of this.d.keys()) this.dial(c, k, sim, time, tod, slide, cream);
+    for (const k of this.d.values()) c.drawImage(this.gloss, k.x - r, k.y - r);
+    this.throttle(c, sim);
+    this.annunciators(c, sim, time);
+    if ((this.tick = (this.tick + 1) % 3) === 0) this.radar(sim, time);
+    c.drawImage(this.rad, this.mfd.x, this.mfd.y);
+    c.restore();
+  }
+  private throttle(c: CanvasRenderingContext2D, sim: Sim): void {
+    const { dpr } = this; if (this.lever.x) { const l = this.lever, y = l.y + l.h * (1 - (sim.cAB[0] ? 1 : sim.cT[0] * 0.86)) - 7 * dpr; const g = c.createLinearGradient(0, y, 0, y + 15 * dpr); g.addColorStop(0, "#80888d"); g.addColorStop(1, "#23282b"); c.fillStyle = g; this.round(c, l.x - 15 * dpr, y, 30 * dpr, 15 * dpr, 4 * dpr); c.fill(); c.fillStyle = "#ffb02e"; c.fillRect(l.x - 15 * dpr, y + 6.5 * dpr, 30 * dpr, 1.6 * dpr); }
+  }
+  /** The moving parts of one dial. */
+  private dial(c: CanvasRenderingContext2D, k: string, sim: Sim, time: number, tod: number, slide: number, cream: string): void {
+    const { r } = this, v = sim.vel, D = (n: string) => (n === k ? this.d.get(n) : undefined);
     c.fillStyle = cream; let q = D("ias");
     if (q) { this.window(c, q.x, q.y + r * 0.34, r * 0.72, r * 0.25, sim.mach[0].toFixed(2), cream); this.needle(c, q.x, q.y, r, this.ang(sim.ias[0] * KT, 0, 900), 0.76, 0.045, cream); }
     if ((q = D("alt"))) { this.drum(c, q.x, q.y - r * 0.02, sim.pos[1] * FT, cream); this.needle(c, q.x, q.y, r, (((sim.pos[1] * FT) % 1000) / 1000) * 6.28319, 0.78, 0.04, cream); }
@@ -172,12 +187,24 @@ export class Panel {
     if ((q = D("turn"))) { const om = sim.om, w = clamp((sim.r[1] * om[0] - sim.u[1] * om[1]) * 6, -1.25, 1.25); this.needle(c, q.x, q.y + r * 0.1, r, w, 0.62, 0.06, cream); c.strokeStyle = "#0b0d0e"; c.lineWidth = r * 0.23; c.beginPath(); c.arc(q.x, q.y - r * 0.55, r * 0.98, 1.17, 1.97); c.stroke(); const s = clamp(-sim.beta[0] * 4, -0.36, 0.36); c.fillStyle = "#dfe3e0"; c.beginPath(); c.arc(q.x + Math.sin(s) * r * 0.98, q.y - r * 0.55 + Math.cos(s) * r * 0.98, r * 0.085, 0, 7); c.fill(); }
     if ((q = D("clock"))) { const now = new Date(); this.window(c, q.x, q.y + r * 0.36, r * 0.74, r * 0.23, `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`, "#9fe8bf"); this.needle(c, q.x, q.y, r, ((tod % 12) / 12) * 6.28319, 0.46, 0.055, cream); this.needle(c, q.x, q.y, r, (tod % 1) * 6.28319, 0.72, 0.038, cream); }
     if ((q = D("stat"))) this.status(c, q, sim);
-    for (const k of this.d.values()) c.drawImage(this.gloss, k.x - r, k.y - r);
-    if (this.lever.x) { const l = this.lever, y = l.y + l.h * (1 - (sim.cAB[0] ? 1 : sim.cT[0] * 0.86)) - 7 * dpr; const g = c.createLinearGradient(0, y, 0, y + 15 * dpr); g.addColorStop(0, "#80888d"); g.addColorStop(1, "#23282b"); c.fillStyle = g; this.round(c, l.x - 15 * dpr, y, 30 * dpr, 15 * dpr, 4 * dpr); c.fill(); c.fillStyle = "#ffb02e"; c.fillRect(l.x - 15 * dpr, y + 6.5 * dpr, 30 * dpr, 1.6 * dpr); }
-    this.annunciators(c, sim, time);
-    if ((this.tick = (this.tick + 1) % 3) === 0) this.radar(sim, time);
-    c.drawImage(this.rad, this.mfd.x, this.mfd.y);
-    c.restore();
+  }
+
+  /** How often each part is worth drawing again, ms. A horizon has to be smooth, a clock does not. */
+  private static readonly EVERY: Record<string, number> = { adi: 30, hsi: 45, alt: 45, radar: 66, lever: 80, lamps: 100, stat: 160, clock: 500 };
+  private due = new Map<string, number>(); private shown = -1; private desk: CanvasRenderingContext2D | null = null;
+  /** Refreshes the few parts that are most overdue and copies them into the software renderer's picture, where they stay until next time. */
+  live(v: Viewer, sim: Sim, time: number, tod: number, now: number): void {
+    const { cv, r, dpr, mfd: m, lever: l } = this, y0 = this.VH - cv.height, cream = this.night > 0.25 ? "#ffd9a8" : "#f3f0e6";
+    if (this.shown !== this.stamp || !this.desk) { this.shown = this.stamp; this.due.clear(); const t = canvas(this.VW, cv.height); this.desk = t.getContext("2d", { willReadFrequently: true })!; }
+    const c = this.desk, all = [...this.d.keys(), "radar", "lamps", ...(l.x ? ["lever"] : [])];
+    for (let n = 0; n < 3; n++) {
+      let k = "", most = 1; for (const q of all) { const w = (now - (this.due.get(q) ?? -1e6)) / (Panel.EVERY[q] ?? 60); if (w > most) { most = w; k = q; } } if (!k) return; this.due.set(k, now);
+      const q = this.d.get(k), box = q ? [q.x - r * 1.02, q.y - r * 1.02, r * (k === "adi" ? 2.4 : 2.04), r * 2.04] : k === "radar" ? [m.x, m.y, m.s, m.s] : k === "lamps" ? [this.lamps[0] - dpr, this.top + (this.VH - this.top) * 0.075 - dpr, this.lamps[4] - this.lamps[0] + this.lamps[5] + dpr * 2, 17 * dpr] : [l.x - 16 * dpr, l.y - 8 * dpr, 32 * dpr, l.h + 16 * dpr];
+      const x = Math.max(0, Math.floor(box[0])), y = Math.max(this.top, Math.floor(box[1])), w = Math.min(this.VW, Math.ceil(box[0] + box[2])) - x, h = Math.min(this.VH, Math.ceil(box[1] + box[3])) - y; if (w < 1 || h < 1) continue;
+      c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = 1; c.drawImage(cv, x, y - y0, w, h, x, y - y0, w, h); c.save(); c.beginPath(); c.rect(x, y - y0, w, h); c.clip(); c.translate(0, -y0); c.textAlign = "center"; c.textBaseline = "middle"; c.lineCap = "round";
+      if (q) { this.dial(c, k, sim, time, tod, 1, cream); c.drawImage(this.gloss, q.x - r, q.y - r); } else if (k === "radar") { this.radar(sim, time); c.drawImage(this.rad, m.x, m.y); } else if (k === "lamps") this.annunciators(c, sim, time); else this.throttle(c, sim);
+      c.restore(); v.paste(c.getImageData(x, y - y0, w, h).data, x, y, w, h);
+    }
   }
 
   private window(c: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, s: string, col: string): void { c.fillStyle = "#020303"; c.fillRect(x - w / 2, y - h / 2, w, h); c.strokeStyle = "rgba(160,170,175,.35)"; c.lineWidth = this.dpr * 0.8; c.strokeRect(x - w / 2, y - h / 2, w, h); c.font = `${Math.round(h * 0.82)}px ${MONO}`; c.fillStyle = col; c.fillText(s, x, y + h * 0.05); }

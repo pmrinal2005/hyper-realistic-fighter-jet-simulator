@@ -1,0 +1,11 @@
+{
+  "name": "patrol-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Room-code WebSocket relay for Patrol",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": { "start": "node index.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}

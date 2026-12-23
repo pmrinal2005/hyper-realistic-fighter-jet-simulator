@@ -9,12 +9,12 @@ import { P } from "./env";
 import { gather } from "./glow";
 import { clamp, wrapD } from "./math";
 import { J, JOB, RECT } from "./raster";
-import type { Viewer } from "./viewer";
+import type { Pix, Viewer } from "./viewer";
 import type { JetMsg, JetReply, PassMsg, PassReply, SkyMsg, SkyReply } from "./worker";
 
 /** An aircraft image: its place on screen when drawn, and the transform that shows it now. */
 export interface Sprite {
-  tag: number; art: CanvasImageSource; w: number; h: number; x: number; y: number;
+  tag: number; /** An image for the canvas, or a picture filed with the viewer. */ art: CanvasImageSource | Pix; w: number; h: number; x: number; y: number;
   /** Depth for sorting, metres. */
   z: number;
   /** Canvas matrix a b c d e f. */
@@ -149,22 +149,24 @@ export class Painter {
     if (k && worst < 4 && late < this.jetMs * this.thrift) { k = 0; this.req.clear(); }
     for (const [tag, s] of this.sprites) if (now - s.seen > 500) { this.drop(s); this.sprites.delete(tag); }
     if (k) {
-      const m: JetMsg = { k: "j", id: ++this.jetId, p, VW, VH, foc, jobs: W.slice(0, k * JOB), n: k, lut: this.lutFor[2] ? this.lut : null, ground }; this.lutFor[2] = false; this.jetBusy = true; this.jetT = now; this.aux.w.postMessage(m, [m.jobs.buffer as ArrayBuffer]);
+      const m: JetMsg = { k: "j", id: ++this.jetId, p, VW, VH, foc, jobs: W.slice(0, k * JOB), n: k, lut: this.lutFor[2] ? this.lut : null, ground, bare: this.viewer !== null }; this.lutFor[2] = false; this.jetBusy = true; this.jetT = now; this.aux.w.postMessage(m, [m.jobs.buffer as ArrayBuffer]);
     }
   }
   private gotJets(m: JetReply): void {
     this.jetBusy = false; if (m.id !== this.jetId) { for (const a of m.art) if ("close" in a) a.close(); return; }
     const now = performance.now(); this.jetMs += (m.ms - this.jetMs) * 0.1;
     for (let i = 0; i < m.n; i++) {
-      const o = i * RECT, r = m.rects, tag = r[o], q = this.req.get(tag); let a: CanvasImageSource | ImageData = m.art[i]; if (!q) continue; this.req.delete(tag);
-      if (a instanceof ImageData) { const c = canvas(a.width, a.height); ctx2d(c).putImageData(a, 0, 0); a = c; }
-      const old = this.sprites.get(tag); if (old) this.drop(old);
+      const o = i * RECT, r = m.rects, tag = r[o], q = this.req.get(tag); let a: CanvasImageSource | ImageData | Pix | null = m.art[i] ?? null; if (!q) continue; this.req.delete(tag);
+      const old = this.sprites.get(tag); if (old) { this.drop(old); this.sprites.delete(tag); }
+      if (this.viewer) a = this.viewer.keep(new Uint8Array(m.texels[i]), r[o + 1], r[o + 2]);
+      else if (a instanceof ImageData) { const c = canvas(a.width, a.height); ctx2d(c).putImageData(a, 0, 0); a = c; }
+      if (!a) continue;
       this.sprites.set(tag, { tag, art: a, w: r[o + 1], h: r[o + 2], x: r[o + 3], y: r[o + 4], z: r[o + 5], m: [1, 0, 0, 1, r[o + 3], r[o + 4]], pts: q.pts, state: q.state, born: now, seen: now, gone: false });
     }
     // asked for but not visible: off screen by now
     for (const [tag, q] of this.req) { const s = this.sprites.get(tag); if (s) { s.gone = true; s.pts = q.pts; s.state = q.state; s.born = now; } } this.req.clear();
   }
-  private drop(s: Sprite): void { if ("close" in s.art) (s.art as ImageBitmap).close(); }
+  private drop(s: Sprite): void { if (this.viewer) this.viewer.free(s.art as Pix); else if ("close" in s.art) (s.art as ImageBitmap).close(); }
   /** True once the own aircraft has been drawn at least once. */
   get posed(): boolean { return this.sprites.has(0); }
 }

@@ -15,6 +15,7 @@ import { FT, Hud, KT } from "./hud";
 import { cleanKit, fromWire, PF, SWEEP_MAX, tail2, toWire, TRIMS, type Kit } from "./hangar";
 import { PART, pivotOf } from "./jetMesh";
 import { paintKey } from "./livery";
+import type { Ink } from "./ink";
 import { clamp, DEG, mulberry, smooth, wrapD, wrapW } from "./math";
 import { Viewer } from "./viewer";
 import { MiniMap } from "./minimap";
@@ -55,6 +56,10 @@ const dice = (): number => Math.floor(Math.random() * BIOME.length);
 const START_AUTO = 16.4;
 /** Slots: 0 player, 1-8 bots, 9 wingman, 10+ remote pilots. */
 const REMOTE0 = 10;
+/** Refresh rates displays really have; the measured one snaps to these. */
+const RATES = [30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 180, 200, 240];
+/** Share of the canvas resolution (per side) left when sharpness is given up for frame rate. */
+const LEAN = 0.8;
 
 export class Engine {
   readonly ui: Ui;
@@ -68,7 +73,11 @@ export class Engine {
   private pool: Hand[] = [];
   private baker!: Hand;
   /** Draws clouds and aircraft; the same worker as the strips on two-core machines. */
-  private aux!: Hand; private viewer: Viewer | null = null; private small = false;
+  private aux!: Hand; private viewer: Viewer | null = null; private ink: Ink | null = null; private small = false;
+  /** Phones, tablets and narrow windows: fewer pixels, fewer threads. Cores, and extra hands that only help to build the world. */
+  private lite = false; private cores = 4; private spare = 0;
+  /** Shared flag that keeps the shading worker off our core while a frame is being made. */
+  private gate: Int32Array | null = null;
   private built!: Built;
   sim!: Sim;
   readonly env = new Env();
@@ -89,15 +98,16 @@ export class Engine {
   private VW = 0; private VH = 0; private vh = 0; private dpr = 1;
   /** World detail: shaded texels per canvas pixel. */
   scale = 0.7;
-  /** Inner resolution of the display (0 full, 1 two thirds, 2 half), share of late frames, main-thread work per frame, refresh interval. */
-  level = 0; private late = 0; private busy = 6; private best = 16.7; private calm = 0; private bar = 0; private barT = 0; private sizeT = 0; private seen = 0; private idle = false; private hush = 0; private room4 = { x: 0, y: 0, w: 1, h: 1 }; private glass: number[][] = [];
+  /** Inner resolution of the display (0 full, 1 two thirds, 2 half), share of late frames, what a frame costs this thread including the browser's own part of it, refresh interval, canvas resolution kept. */
+  level = 0; private late = 0; /** The same over seconds: one hiccup must not cost a display its rate. */ private jam = 0; private busy = 6; /** What frames have cost over the last seconds: one heavy moment is no reason to halve the rate. */ private strain = 6; private best = 16.7; private fit = 1; private calm = 0; private bar = 0; private barT = 0; private sizeT = 0; private seen = 0; private idle = false; private hush = 0; private room4 = { x: 0, y: 0, w: 1, h: 1 }; private glass: number[][] = [];
   /** Refreshes per frame, share of the full resolution the GPU shades at, and when either last changed or failed. */
-  private div = 1; private fine2 = 1; private divT = 0; private failT = -1e9; private failAt = 0;
+  private div = 1; private fine2 = 1; private divT = 0; private failT = -1e9; private failAt = 0; private patience = 4000;
+  private gaps: number[] = []; private low: number[] = []; private tail = new MessageChannel(); private began = 0; private mapT = 0; private keep: number[][] = []; private keepT = 0; /** Height a camera notch takes from the top edge, CSS pixels. */ private notch = 0;
   private tier = 0; private gn = 0; private frames = 0; private fpsT = 0;
   private last = 0; private tick = 0; private raf = 0; private skip = 0; private dirty = 4; private drawn = 0; private jump = true;
   /** Panel paint job kept in the picture: -1 none. */
   private baked = -1;
-  private thumb = canvas(320, 180); private thumbT = 0;
+  private thumb = canvas(8); private thumbT = 0;
   time = 0;
   private dt = 0.016;
   private stopped = false;
@@ -123,6 +133,8 @@ export class Engine {
     this.ui.here = this.ui.set.region < 0 ? dice() : this.ui.set.region;
     this.panel = new Panel(el.panel); this.map = new MiniMap(el.map);
     this.sound.vol = this.ui.set.vol;
+    // a message sent from a frame arrives once the browser has taken that frame over: only then is its real cost known
+    this.tail.port1.onmessage = () => { const ms = (this.cost[2] = performance.now() - this.began); this.busy += (Math.min(ms, 50) - this.busy) * 0.1; if (this.gate) Atomics.store(this.gate, 0, 0); };
   }
 
   // ── start-up ───────────────────────────────────────────────────────────────
@@ -132,22 +144,26 @@ export class Engine {
       const q = new URLSearchParams(location.search), hc = navigator.hardwareConcurrency || 4, plain = q.get("simd") === "0", bad = (why: string) => this.put({ error: `A background worker failed: ${why}` });
       // A hardware GPU takes over the world when there is one; everything else stays identical.
       this.gpu = q.get("gpu") === "0" ? null : GpuWorld.create(this.el.gl, q.get("gpu") === "1");
-      const n = clamp(Number(q.get("threads")) || (this.gpu ? Math.min(3, hc - 1) : hc <= 2 ? 1 : hc <= 4 ? 2 : hc <= 6 ? 3 : 4), 1, 6); this.small = hc <= 2 && !this.gpu;
+      this.cores = hc; this.lite = this.ui.touch || Math.min(innerWidth, innerHeight) < 500;
+      // The page and the browser's compositor keep a core each. Phones have few fast ones, so they shade with one or two workers whatever they report.
+      const n = clamp(Number(q.get("threads")) || (this.gpu ? Math.min(3, hc - 1) : hc <= 2 ? 1 : this.lite ? (hc <= 5 ? 1 : 2) : hc <= 4 ? 2 : hc <= 6 ? 3 : 4), 1, 6); this.small = hc <= 2 && !this.gpu; this.spare = this.gpu || q.has("threads") ? 0 : clamp(hc - 2 - n, 0, 3);
+      const isolated = typeof SharedArrayBuffer !== "undefined" && (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === true, few = hc <= 2 || (this.lite && hc <= 4);
+      this.gate = isolated && !this.gpu && few && q.get("gate") !== "0" ? new Int32Array(new SharedArrayBuffer(4)) : null;
       this.pool = Array.from({ length: n }, () => new Hand(bad)); this.baker = new Hand(bad); this.aux = this.small ? this.pool[0] : new Hand(bad);
       this.vc = this.el.view.getContext("2d", { alpha: !!this.gpu })!;
       if (this.gpu) { const ch = new MessageChannel(); this.gpu.listen(ch.port1); await this.baker.call({ k: "peers", ports: [] }); void this.baker.call({ k: "raw", port: ch.port2 }, [ch.port2]); }
       else {
         this.viewer = await Viewer.create(plain, n);
         const mem = q.get("shared") === "0" ? null : sharedMemory(n), ports: MessagePort[] = [], priv: MessagePort[] = [], link = (h: Hand, to: MessagePort[]) => { const ch = new MessageChannel(); void h.call({ k: "peer", port: ch.port1 }, [ch.port1]); to.push(ch.port2); };
-        this.pool.forEach((h, i) => { void h.call({ k: "role", mem, i, n, sky: this.small, plain }); link(h, ports); if (!mem && !this.small) link(h, priv); });
-        if (!this.small) { void this.aux.call({ k: "role", mem, i: -1, n, sky: true, plain, ports: priv }, priv); link(this.aux, ports); }
+        this.pool.forEach((h, i) => { void h.call({ k: "role", mem, i, n, sky: this.small, plain, gate: this.gate }); link(h, ports); if (!mem && !this.small) link(h, priv); });
+        if (!this.small) { void this.aux.call({ k: "role", mem, i: -1, n, sky: true, plain, ports: priv, gate: this.gate }, priv); link(this.aux, ports); }
         await this.baker.call({ k: "peers", ports, mem, skyLast: !this.small }, ports);
       }
       this.el.gl.style.display = this.gpu ? "block" : "none"; this.el.root.dataset.gpu = String(!!this.gpu);
-      if (this.gpu && this.ui.touch) this.fine2 = 0.7; // phones start light and earn more
+      if (this.gpu && this.ui.touch) this.fine2 = 0.6; // phones start light and earn more
       this.painter = new Painter(this.pool, this.aux, this.viewer, (x, z) => this.sim.ground(x, z));
-      this.painter.jetGap = this.small ? 30 : 14; this.painter.passGap = this.small ? 70 : 55; this.painter.skyGap = this.small ? 460 : 260; this.painter.thrift = this.small ? Number(q.get("thrift") ?? 5) : 0; this.hush = this.small ? Number(q.get("hush") ?? 2) : 0;
-      this.scene = new Scene(this.vc); if (this.viewer) this.scene.preload(this.viewer);
+      this.painter.jetGap = this.small ? 30 : 14; this.painter.passGap = this.small ? 70 : 55; this.painter.skyGap = this.small ? 460 : 260; this.painter.thrift = this.small ? Number(q.get("thrift") ?? 5) : 0; this.hush = this.small && !this.gate ? Number(q.get("hush") ?? 2) : 0;
+      this.ink = this.viewer?.ink ?? null; this.scene = new Scene(this.ink ?? this.vc, this.ink ? null : this.vc); if (this.viewer) this.scene.preload(this.viewer);
       this.put({ gpu: !!this.gpu });
       this.listen();
       await this.load(this.ui.seed);
@@ -158,7 +174,8 @@ export class Engine {
 
   private async load(seed: number): Promise<void> {
     this.put({ phase: "load", seed, prog: 0.01, msg: "Raising mountains" });
-    const b = (this.built = await buildWorld(this.small ? this.pool : [...this.pool, this.aux], this.baker, seed, (prog, msg) => { if (prog > this.ui.prog) this.put({ prog, msg }); }));
+    const extra = Array.from({ length: this.spare }, () => new Hand());
+    const b = (this.built = await buildWorld([...(this.small ? this.pool : [...this.pool, this.aux]), ...extra], this.baker, seed, (prog, msg) => { if (prog > this.ui.prog) this.put({ prog, msg }); })); for (const h of extra) h.w.terminate();
     this.fx.clear();
     this.sim = new Sim({ height: b.height, climate: b.climate, spawn: b.spawn }, this.env, this.fx, {
       sound: (n, x, y, z, g) => this.sfx(n, x, y, z, g), feed: (t, c) => this.feed(t, c), net: (e) => this.tell(e), flash: (t) => { this.note = t; this.noteT = 0; },
@@ -184,7 +201,7 @@ export class Engine {
     this.put({ prog: 1 });
   }
 
-  dispose(): void { this.stopped = true; clearTimeout(this.fine); cancelAnimationFrame(this.raf); for (const f of this.off) f(); this.net?.close(); this.sound.toggle(false); for (const h of this.pool) h.w.terminate(); this.aux?.w.terminate(); this.baker?.w.terminate(); }
+  dispose(): void { this.stopped = true; this.tail.port1.close(); if (this.gate) { Atomics.store(this.gate, 0, 0); Atomics.notify(this.gate, 0); } clearTimeout(this.fine); cancelAnimationFrame(this.raf); for (const f of this.off) f(); this.net?.close(); this.sound.toggle(false); for (const h of this.pool) h.w.terminate(); this.aux?.w.terminate(); this.baker?.w.terminate(); }
 
   // ── settings: the title card, the pause menu and rooms all come through here ─
   set(p: Partial<Omit<Settings, "kit">> & { kit?: Partial<Kit> }): void {
@@ -280,7 +297,7 @@ export class Engine {
     this.sound.hush(on); this.sound.play("click"); this.put({ paused: on, roster: null });
   }
   toggleSound(on = !this.ui.sound): void { this.sound.toggle(on); this.put({ sound: on }); }
-  cycleView(): void { if (this.ui.paused) return; const v = (this.camPick = this.camPick === VIEW.COCKPIT ? VIEW.TOP : this.camPick + 1); this.cam.set(v); this.mapOn = v !== VIEW.COCKPIT; this.sim.altHold = this.sim.pos[1]; this.sound.play("click"); this.put({ view: v, map: this.mapOn }); }
+  cycleView(): void { if (this.ui.paused) return; this.keepT = performance.now() - 330; const v = (this.camPick = this.camPick === VIEW.COCKPIT ? VIEW.TOP : this.camPick + 1); this.cam.set(v); this.mapOn = v !== VIEW.COCKPIT; this.sim.altHold = this.sim.pos[1]; this.sound.play("click"); this.put({ view: v, map: this.mapOn }); }
   cycleMap(): void { if (this.ui.view === VIEW.COCKPIT) { this.mapOn = !this.mapOn; this.put({ map: this.mapOn }); } else this.map.zoom ^= 1; this.sound.play("click"); }
   action(k: "roll" | "missile" | "flare"): void {
     if (this.ui.phase !== "fly" || this.ui.paused) return;
@@ -341,25 +358,33 @@ export class Engine {
 
   // ── frame pipeline ─────────────────────────────────────────────────────────
   private loop = (now: number): void => {
-    if (this.stopped) return; this.raf = requestAnimationFrame(this.loop);
-    const gap = now - this.tick; this.tick = now;
-    // refresh interval: settles on the shortest gap that keeps coming back
-    if (gap > 3 && gap < 60) this.best += gap < this.best * 0.8 ? (gap - this.best) * 0.12 : gap < this.best * 1.2 ? (gap - this.best) * 0.04 : 0.002;
-    // every refresh of the display is used, up to about 150 a second; an even divisor of it only where a frame would not fit
-    const div = Math.max(this.div, Math.ceil(6.4 / this.best - 0.05), 1); if (div > 1 && ++this.skip % div) return;
-    this.draw(now, this.best * div);
+    if (this.stopped) return; this.raf = requestAnimationFrame(this.loop); this.refresh(now - this.tick); this.tick = now;
+    // Every refresh of the display is used, whatever its rate. Half of them only where a frame does not fit into one: see govern().
+    if (this.div > 1 && ++this.skip % this.div) return;
+    this.began = 0; this.draw(now, this.best * this.div); if (this.began) this.tail.port2.postMessage(0);
   };
+  /** Refresh interval of the display: the shortest gap that keeps coming back over the last few seconds. */
+  private refresh(gap: number): void {
+    if (gap > 2.5 && gap < 60) this.gaps.push(gap); if (this.gaps.length < 24) return;
+    const g = this.gaps.sort((a, b) => a - b), base = g[3] * 1.15; let sum = 0, n = 0; for (const x of g) if (x < base) { sum += x; n++; } this.gaps = [];
+    this.low.push(sum / n); if (this.low.length > 12) this.low.shift(); const l = this.low.slice().sort((a, b) => a - b); let t = l[Math.min(1, l.length - 1)];
+    for (const hz of RATES) if (Math.abs((t * hz) / 1000 - 1) < 0.05) { t = 1000 / hz; break; }
+    this.best = clamp(t, 4, 34);
+  }
 
-  /** Main-thread milliseconds of the last frame: advancing it and drawing it. */
-  readonly cost = [0, 0];
+  /** Main-thread milliseconds of the last frame: advancing it, drawing it, and all of it including the browser's own work. */
+  readonly cost = [0, 0, 0];
   /** One displayed frame, start to finish. Nothing in here waits for a worker. */
   private draw(now: number, period: number): void {
     const { sim, env, cam, p, painter, viewer } = this, frozen = this.ui.paused && !this.net, gap = now - this.last, dt = (this.dt = clamp(gap / 1000, 0.001, 0.12)), t0 = performance.now(), fly = this.ui.phase === "fly";
     // a paused sortie redraws only when something changed, and then barely; the title idles at half rate on weak machines
     if (frozen && this.dirty <= 0 && now - this.drawn < 700) return;
     // the menu keeps the full refresh rate while there is time to spare, and half of it on machines where the page needs the rest
-    const title = this.ui.phase === "title"; if (title) this.idle = this.idle ? this.busy > 6.5 : this.busy > 9; const half = title && this.idle; if (half && gap < period * 1.7) return;
-    this.last = now; this.drawn = now; this.dirty--;
+    const title = this.ui.phase === "title"; if (title) this.idle = this.busy > (this.idle ? 0.62 : 0.86) * Math.max(period, 16.6); const half = title && this.idle; if (half && gap < period * 1.7) return;
+    this.began = t0; this.last = now;
+    // while frames are being missed the page gets its core to itself, at the price of a softer world; faster than 75 Hz the worker would do nothing but stop and start
+    if (this.gate && period > 12 && this.jam > 0.035) Atomics.store(this.gate, 0, 1);
+    this.drawn = now; this.dirty--;
     if (!frozen) {
       this.time += dt; this.noteT += dt; this.controls(now);
       const was = sim.st[0]; sim.advance(dt); if (was === ST.DEAD && sim.st[0] === ST.FLY) { this.snapEx = false; cam.snap(sim); }
@@ -387,38 +412,47 @@ export class Engine {
     const c = this.vc, ps = this.el.panel.style, slide = smooth(0.25, 1, ck);
     c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = "source-over"; c.globalAlpha = 1;
     const b = this.bolt; b.t += dt; b.amp = b.t < 0.5 ? Math.max(0, 1 - b.t * 2) * (0.55 + 0.45 * Math.sin(b.t * 70)) : 0;
-    const scene: SceneIn = { sim, env, p, painter, VW, VH: vh, world: this.thumb, grid: !this.gpu, cockpit: ck, budget: this.gpu ? 6e6 : [2.6e6, 1.9e6, 1.2e6][this.tier], bolt: b.amp > 0 ? b : null, time: this.time, dt, dpr, holes: title ? this.glass : [] };
-    if (this.gpu) { this.gpu.draw(p, VW, vh, this.time, this.fine2); const hpx = `${vh / dpr}px`, gs = this.el.gl.style; if (gs.height !== hpx) gs.height = hpx; c.clearRect(0, 0, VW, VH); }
-    else {
-      // once the cockpit is up its painted parts live in the picture itself; a canvas that is overwritten whole needs no copy of its old contents
-      const up = slide > 0.999, v = viewer!; if (slide > 0.002) this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]);
-      if (up) { if (this.baked !== this.panel.stamp) { const d = this.panel.still(); this.baked = v.cockpit(d.data, VW, VH, vh) ? this.panel.stamp : -2; } } else { if (this.baked !== -1) { v.cockpit(null); this.baked = -1; } if (vh < VH) v.blank(VW, VH, vh); }
-      v.glass = this.glass; v.under = env.sky ? () => this.scene.under(scene, v) : null; c.putImageData(v.render(p, VW, vh, this.level, VH), 0, 0);
-      if (ck > 0.5 && env.w.rain > 0.05 && now - this.thumbT > 90) { this.thumbT = now; this.shrink(vh); }
-    }
+    const scene: SceneIn = { sim, env, p, painter, VW, VH: vh, world: this.thumb, grid: !this.gpu, cockpit: ck, budget: this.gpu ? 6e6 : [2.6e6, 1.9e6, 1.2e6][this.tier], bolt: b.amp > 0 ? b : null, time: this.time, dt, dpr, holes: title ? this.glass : [], dim: fly ? sim.gStrain * 1.05 : 0 };
     // the pause menu frosts everything, so there is nothing to draw on top
-    if (this.ui.paused && this.glass.length) { this.stats(); this.frames++; const all = performance.now() - t0; this.cost[1] = all - this.cost[0]; if (!frozen) this.govern(now, gap, period, all); return; }
-    scene.world = this.gpu ? this.el.gl : this.thumb;
-    this.scene.draw(scene);
-    if (fly) {
-      const e = this.scene; e.veil(150, 160, 170, this.mist * 0.55 * ck, VW, vh); e.veil(4, 6, 9, sim.gStrain * 1.05, VW, vh); if (sim.gStrain > 0.72) e.veil(4, 6, 9, (sim.gStrain - 0.72) * 3, VW, vh); e.veil(190, 14, 10, sim.redout * 0.72, VW, vh);
-      const sideways = this.ui.touch && innerHeight <= 500, upright = innerWidth <= 720 && !sideways;
-      this.hud.draw({ side: sideways ? (this.camPick === VIEW.COCKPIT ? 192 : 206) * dpr : 0, c, sim, proj: this.scene.proj, VW, VH: vh, dpr, view: this.camPick, time: this.time, cur: this.ui.touch || this.ui.paused || !sim.inp.active ? null : { x: this.mouse.x * dpr, y: this.mouse.y * dpr }, note: this.note, noteT: this.noteT, top: this.ui.touch || upright ? (upright ? 104 : 42) * dpr : 0, hidden: (x, y, d) => { if (!viewer) return false; viewer.probe(x, y); return viewer.dist < d - 70; } });
+    const covered = this.ui.paused && this.glass.length > 0;
+    const veils = (put: (r: number, g: number, b: number, a: number) => void) => { put(150, 160, 170, this.mist * 0.55 * ck); put(4, 6, 9, sim.gStrain * 1.05); if (sim.gStrain > 0.72) put(4, 6, 9, (sim.gStrain - 0.72) * 3); put(190, 14, 10, sim.redout * 0.72); };
+    const sideways = this.ui.touch && innerHeight <= 500, upright = innerWidth <= 720 && innerHeight > 500;
+    if (fly && now - this.keepT > 380) {
+      this.keepT = now; this.keep.length = 0; this.notch = parseFloat(getComputedStyle(this.el.root).getPropertyValue("--st")) || 0; for (const e of Array.from(this.el.root.querySelectorAll<HTMLElement>(".touch button,.badge,.top > *,.count,.guns button,.p-map"))) { const r = e.getBoundingClientRect(); if (r.width > 4 && (this.mapOn || e !== this.el.map)) this.keep.push([r.left * dpr, r.top * dpr, r.right * dpr, r.bottom * dpr]); }
     }
-    if (slide > 0.002) {
-      this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]);
-      // over the GPU's picture the painted panel is its own layer; without one a single canvas is cheaper to put on screen
-      if (this.gpu) { ps.visibility = "visible"; ps.transform = `translateY(${((1 - slide) * 112).toFixed(1)}%)`; } else if (this.baked < 0) { const cv = this.el.panel; c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = 1; c.drawImage(cv, 0, Math.round(VH - cv.height + (1 - slide) * 1.12 * cv.height)); }
-      this.panel.draw(c, sim, this.time, env.tod, slide, env.flash, this.baked >= 0);
-    } else if (ps.visibility !== "hidden") ps.visibility = "hidden";
-    if (fly && this.mapOn && this.frames % 4 === 0) this.map.draw(sim, this.time, dt * 4);
+    const symbols = () => this.hud.draw({ side: sideways ? (this.camPick === VIEW.COCKPIT ? 192 : 206) * dpr : 0, cv: this.ink ? null : c, ink: this.ink, sim, proj: this.scene.proj, VW, VH: vh, dpr, view: this.camPick, time: this.time, cur: this.ui.touch || this.ui.paused || !sim.inp.active ? null : { x: this.mouse.x * dpr, y: this.mouse.y * dpr }, note: this.note, noteT: this.noteT, keep: this.keep, top: (this.ui.touch || upright ? (upright ? 104 : 42) + this.notch : 0) * dpr, hidden: (x, y, d) => { if (!viewer) return false; viewer.probe(x, y); return viewer.dist < d - 70; } });
+    if (viewer) {
+      // Everything goes into one picture in our own memory, and the browser gets it in one piece: it never has to stroke a line itself.
+      const v = viewer, up = slide > 0.999; if (slide > 0.002) this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]);
+      if (up) { if (this.baked !== this.panel.stamp) { const d = this.panel.still(); this.baked = v.cockpit(d.data, VW, VH, vh) ? this.panel.stamp : -2; } } else { if (this.baked !== -1) { v.cockpit(null); this.baked = -1; } if (vh < VH) v.blank(VW, VH, vh); }
+      v.glass = this.glass; v.under = env.sky ? () => { this.scene.under(scene, v); if (!covered && fly) { veils((r, g, b2, a) => v.veil(r, g, b2, a)); if (up && env.flash > 0.1) v.veil(207, 220, 255, Math.min(0.3, env.flash * 0.12), true); } } : null; v.render(p, VW, vh, this.level, VH);
+      if (!covered) { if (ck > 0.5 && env.w.rain > 0.05 && now - this.thumbT > 90) { this.thumbT = now; v.mini(); } this.scene.draw(scene, v); }
+      const picture = v.finish();
+      if (!covered && fly) symbols();
+      if (!covered && up && this.baked >= 0) { this.panel.live(v, sim, this.time, env.tod, now); }
+      c.putImageData(picture, 0, 0);
+      // while the panel rises into view, or where it is too intricate to keep, the canvas still draws it
+      if (!covered && slide > 0.002 && this.baked < 0) { const cv = this.el.panel; c.globalAlpha = 1; c.drawImage(cv, 0, Math.round(VH - cv.height + (1 - slide) * 1.12 * cv.height)); this.panel.draw(c, sim, this.time, env.tod, slide, env.flash); }
+      if (ps.visibility !== "hidden") ps.visibility = "hidden";
+    } else if (this.gpu) {
+      this.gpu.draw(p, VW, vh, this.time, this.fine2); const hpx = `${vh / dpr}px`, gs = this.el.gl.style; if (gs.height !== hpx) gs.height = hpx; c.clearRect(0, 0, VW, VH);
+      if (!covered) {
+        scene.world = this.el.gl; this.scene.draw(scene); if (fly) { veils((r, g, b2, a) => this.scene.veil(r, g, b2, a, VW, vh)); symbols(); }
+        // over the GPU's picture the painted panel is its own layer
+        if (slide > 0.002) { this.panel.layout(VW, VH, Math.round(VH * 0.64), dpr, p[P.NI]); ps.visibility = "visible"; ps.transform = `translateY(${((1 - slide) * 112).toFixed(1)}%)`; this.panel.draw(c, sim, this.time, env.tod, slide, env.flash); } else if (ps.visibility !== "hidden") ps.visibility = "hidden";
+      }
+    }
+    if (covered) { this.stats(); this.frames++; this.cost[1] = performance.now() - t0 - this.cost[0]; if (!frozen) this.govern(now, gap, period); return; }
+    if (fly && this.mapOn && now - this.mapT > 62) { this.map.draw(sim, this.time, Math.min(0.2, (now - this.mapT) / 1000)); this.mapT = now; }
     this.mixer(); this.stats(); this.frames++; if (this.hush) this.pool[0].w.postMessage({ k: "h", ms: this.hush });
-    const all = performance.now() - t0; this.cost[1] = all - this.cost[0]; if (!frozen) this.govern(now, gap, half ? period * 2 : period, all);
+    this.cost[1] = performance.now() - t0 - this.cost[0]; if (!frozen) this.govern(now, gap, half ? period * 2 : period);
   }
   /** Reads from the page where the aircraft has room to stand and which panels are glass. Glass is frosted inside the picture itself: a browser without a GPU would spend several milliseconds a frame on the CSS filter. */
   survey(): void {
     const q = this.el.root, W = innerWidth, H = innerHeight, s = q.querySelector("[data-stage]")?.getBoundingClientRect(); this.glass.length = 0;
-    this.room4 = s && s.width > 60 && s.height > 60 ? { x: (s.left + s.right) / 2 / W - 0.5, y: 0.5 - (s.top + s.bottom) / 2 / H, w: s.width / W, h: s.height / H } : { x: 0, y: 0, w: 1, h: 1 };
+    const was = this.room4; this.room4 = s && s.width > 60 && s.height > 60 ? { x: (s.left + s.right) / 2 / W - 0.5, y: 0.5 - (s.top + s.bottom) / 2 / H, w: s.width / W, h: s.height / H } : { x: 0, y: 0, w: 1, h: 1 };
+    // the page has given the aircraft another place to stand: the camera jumps there, so the world is drawn anew at once
+    if (this.ui.phase === "title" && Math.abs(was.x - this.room4.x) + Math.abs(was.y - this.room4.y) + Math.abs(was.w - this.room4.w) + Math.abs(was.h - this.room4.h) > 0.05) this.jump = true;
     if (!this.gpu) for (const e of Array.from(q.querySelectorAll<HTMLElement>("[data-frost]"))) { const r = e.getBoundingClientRect(), k = this.dpr; if (r.width > 8 && r.height > 8) this.glass.push([Math.round(r.left * k), Math.round(r.top * k), Math.round(r.right * k), Math.round(r.bottom * k), (Number(e.dataset.frost) || 0) * k]); }
   }
   /** Shows off what the page is about: burner lit without gaining speed, swing wings at work. */
@@ -426,15 +460,15 @@ export class Engine {
     const s = this.sim; if (s.kits[0].jet === 2) s.sweep[0] = 0.5 - 0.5 * Math.cos(this.time * 0.55);
     s.ab[0] += ((this.demo || this.cam.show === 3 ? 1 : 0) - s.ab[0]) * Math.min(1, dt * 9); const V = Math.hypot(s.vel[0], s.vel[1], s.vel[2]); if (V > 240) for (let i = 0; i < 3; i++) s.vel[i] *= 240 / V;
   }
-  /** A small copy of the view for the drops on the canopy to refract. */
-  private shrink(vh: number): void {
-    const { VW } = this, w = 320, h = 180, s = new Uint32Array(this.viewer!.pixels(VW, vh).buffer as ArrayBuffer, this.viewer!.pixels(VW, vh).byteOffset, VW * vh), c = this.thumb.getContext("2d")!, im = c.createImageData(w, h), d = new Uint32Array(im.data.buffer);
-    for (let y = 0; y < h; y++) for (let x = 0, r = ((y * vh / h) | 0) * VW; x < w; x++) d[y * w + x] = s[r + ((x * VW / w) | 0)]; c.putImageData(im, 0, 0);
+  /** Pixels of the canvas. The page thread has to fill every one of them on every refresh, so without a GPU phones get what they can fill at 120 Hz; Ultra buys more. */
+  private budget(): number {
+    const g = this.ui.set.gfx, ultra = g === "ultra", perf = g === "performance";
+    if (this.gpu) return this.lite ? (ultra ? 2.4e6 : 1.7e6) : 5.2e6;
+    if (this.lite) return ultra ? 1.3e6 : perf ? 4.4e5 : this.cores <= 4 ? 6.2e5 : 8e5;
+    return ultra ? 3.8e6 : perf ? 1.4e6 : 2.1e6;
   }
-
-  /** Canvas at the display's own resolution: a browser without a GPU spends more time stretching a canvas than we need to fill it. */
   private measure(): void {
-    const w = innerWidth, h = innerHeight, cap = Math.sqrt((this.ui.touch ? (this.gpu ? 2.4e6 : 1.25e6) : this.gpu ? 5.2e6 : 3.8e6) / (w * h)), k = clamp(Math.min(devicePixelRatio || 1, cap), 0.5, 2.5), v = this.el.view, W = Math.round(w * k), H = Math.round(h * k);
+    const w = innerWidth, h = innerHeight, cap = Math.sqrt(this.budget() / (w * h)), k = clamp(Math.min(devicePixelRatio || 1, cap) * this.fit, 0.5, 2.5), v = this.el.view, W = Math.round(w * k), H = Math.round(h * k);
     if (v.width !== W || v.height !== H) { v.width = W; v.height = H; this.VW = W; this.VH = H; this.dpr = W / w; this.baked = -3; }
     this.map.size(this.el.map.clientWidth || 188, Math.max(1, Math.min(2, devicePixelRatio || 1)));
   }
@@ -489,24 +523,35 @@ export class Engine {
   }
 
   /**
-   * Smoothness first. Late frames, or a page thread with little time to spare,
-   * lower the inner resolution within a few frames; it recovers slowly, and not
-   * past a level that has just failed. World detail follows how long a pass
-   * takes in the background, which never affects the frame rate.
+   * Smoothness first. What a frame costs this thread is weighed against one refresh of the display. When it does not
+   * fit, sharpness goes first, in steps that take effect within a few frames: inner resolution, then canvas
+   * resolution. Only when all of that is spent does a fast display get every second refresh; the full rate is tried
+   * again after a while, less and less often if it keeps failing. World detail follows how long a pass takes in the
+   * background, which never affects the frame rate.
    */
-  private govern(now: number, gap: number, period: number, work: number): void {
-    this.late += ((gap > period * 1.4 ? 1 : 0) - this.late) * 0.07; this.busy += (work - this.busy) * 0.1;
+  private govern(now: number, gap: number, period: number): void {
+    const miss = gap > period * 1.45 ? 1 : 0, t = Math.min(gap, 200) / 1000; this.late += (miss - this.late) * Math.min(1, t * 3.6); this.jam += (miss - this.jam) * Math.min(1, t * 0.45); this.strain += (this.busy - this.strain) * Math.min(1, t * 0.7);
     if (++this.gn < 8) return; this.gn = 0; const g = this.ui.set.gfx;
-    this.pace(now, period);
-    if (this.gpu) { this.fx.budget = this.late > 0.3 ? 0.7 : 1; return; }
+    if (this.gpu) { this.pace(now); this.fx.budget = this.late > 0.3 ? 0.7 : 1; return; }
     // a picture shaded at low density gains nothing from a finer display pass
-    const lo = Math.max(g === "performance" ? 1 : 0, this.scale < 0.6 ? 2 : this.scale < 0.8 ? 1 : 0, this.bar), hi = g === "ultra" ? 1 : 2, over = this.late > 0.22 || this.busy > period * 0.74, since = now - this.sizeT;
-    if (over) { this.calm = 0; if (since > 400 && this.level < hi) { if (since < 6000) { this.bar = this.level + 1; this.barT = now; } this.level++; this.sizeT = now; this.late *= 0.4; this.busy *= 0.8; } }
-    else if (this.late < 0.06 && this.busy < period * 0.5) { if (this.bar && now - this.barT > 25000) this.bar = 0; if (++this.calm > 12 && since > 2000 && this.level > lo) { this.level--; this.sizeT = now; this.calm = 0; } }
-    else this.calm = 0;
-    this.level = clamp(this.level, Math.min(lo, hi), hi);
+    const lo = Math.max(g === "performance" ? 1 : 0, this.scale < 0.6 ? 2 : this.scale < 0.8 ? 1 : 0, this.bar), hi = g === "ultra" ? 1 : 2, over = this.late > 0.22 || this.busy > period * 0.88, since = now - this.sizeT, one = this.best * this.div;
+    const eased = () => { this.sizeT = now; this.calm = 0; this.late *= 0.35; };
+    // few cores and a fast display: the shading worker leaves part of its time to the threads that put frames on screen
+    const brisk = one < 12 && this.small; this.painter.passGap = this.small ? (brisk ? clamp(this.painter.passMs * 1.3, 70, 260) : 70) : 55; this.painter.skyGap = this.small ? (brisk ? 850 : 600) : 260;
+    if (over) {
+      this.calm = 0;
+      if (this.level < hi) { if (since > 350) { if (since < 6000) { this.bar = this.level + 1; this.barT = now; } this.level++; this.busy *= 0.8; eased(); } }
+      else if (this.fit > LEAN && g !== "ultra") { if (since > 900) { this.fit = LEAN; this.busy *= 0.8; eased(); } }
+      // half the refreshes only when a frame really does not fit into one: hiccups from outside would not go away
+      else if (one < 15 && since > 3000 && (Math.min(this.busy, this.strain) > one * 0.95 || this.jam > 0.55)) { this.jam = 0; this.strain = 0; this.div++; this.divT = now; this.patience = Math.min(60000, this.patience * 2); eased(); }
+    } else if (this.late < 0.06) {
+      if (this.bar && now - this.barT > 25000) this.bar = 0;
+      if (this.div > 1 && (now - this.divT > this.patience || (now - this.divT > 2500 && Math.max(this.busy, this.strain) < this.best * (this.div - 1) * 0.8))) { this.div--; this.jam = 0; this.level = hi; eased(); }
+      else if (this.busy < period * 0.56 && ++this.calm > 12 && since > 2000 && this.div === 1) { if (this.fit < 1) { if (since > 30000) { this.fit = 1; eased(); } } else if (this.level > lo) { this.level--; eased(); } }
+    } else this.calm = 0;
+    this.level = clamp(this.level, Math.min(lo, hi), hi); if (g === "ultra") this.fit = 1;
     // detail: a new pass every six to eight refreshes
-    const n = this.painter.passes, pf = this.painter.passMs, goal = this.small ? 150 : 104, sLo = g === "ultra" ? 0.8 : g === "performance" ? 0.36 : 0.4, sHi = g === "performance" ? 0.7 : 1;
+    const n = this.painter.passes, pf = this.painter.passMs, goal = this.small ? 180 : this.lite ? 120 : 104, sLo = g === "ultra" ? 0.8 : g === "performance" ? 0.4 : 0.46, sHi = g === "performance" ? 0.8 : 1;
     if (n !== this.seen) { this.seen = n; this.scale = clamp(pf > goal * 1.12 ? this.scale * 0.95 : pf < goal * 0.85 ? this.scale * 1.03 : this.scale, sLo, sHi); }
     this.tier = this.late > 0.35 ? 2 : this.late > 0.18 ? 1 : 0; this.fx.budget = [1, 0.8, 0.55][this.tier];
   }
@@ -515,19 +560,17 @@ export class Engine {
    * Keeps frames on the display's own rhythm. A GPU that falls behind shades fewer pixels first; only when that is
    * exhausted, or the page thread itself cannot keep up, does a fast display get every second refresh.
    */
-  private pace(now: number, period: number): void {
-    const since = now - this.divT, g = this.ui.set.gfx, lo = g === "ultra" ? 0.8 : 0.5, hi = g === "performance" ? 0.7 : 1, over = this.late > 0.24; if (since < 450) return;
+  private pace(now: number): void {
+    const since = now - this.divT, g = this.ui.set.gfx, lo = g === "ultra" ? 0.8 : this.lite ? 0.4 : 0.5, hi = g === "performance" ? 0.7 : 1, over = this.late > 0.24; if (since < 450) return;
     const set = (div: number, k: number) => { this.div = div; this.fine2 = clamp(k, lo, hi); this.divT = now; this.late *= 0.35; };
     if (this.fine2 > hi || this.fine2 < lo) { set(this.div, this.fine2); return; }
     const room = this.best * this.div;
-    if (this.busy > room * 0.82 && room < 15 && this.div < 4 && (this.gpu || this.level >= (g === "ultra" ? 1 : 2))) { this.failT = now; this.failAt = 0; set(this.div + 1, this.fine2); }
-    else if (this.gpu && over) { if (this.fine2 > lo + 0.01) { this.failT = now; this.failAt = this.fine2; set(this.div, this.fine2 * 0.84); } else if (room < 15 && this.div < 4) { this.failT = now; set(this.div + 1, this.fine2); } }
-    else if (!this.gpu && over && this.level >= (g === "ultra" ? 1 : 2) && room < 15 && since > 1500) { this.failT = now; set(this.div + 1, this.fine2); }
+    if (this.busy > room * 0.92 && room < 15) { this.failT = now; this.failAt = 0; set(this.div + 1, this.fine2); }
+    else if (over) { if (this.fine2 > lo + 0.01) { this.failT = now; this.failAt = this.fine2; set(this.div, this.fine2 * 0.84); } else if (room < 15) { this.failT = now; set(this.div + 1, this.fine2); } }
     else if (this.late < 0.05 && since > 2500) {
-      if (this.div > 1 && this.busy < this.best * (this.div - 1) * 0.6 && now - this.failT > 12000) set(this.div - 1, this.fine2);
-      else if (this.gpu && this.fine2 < hi - 0.01 && (this.fine2 * 1.12 < this.failAt * 0.98 || now - this.failT > 15000)) set(this.div, this.fine2 * 1.12);
+      if (this.div > 1 && this.busy < this.best * (this.div - 1) * 0.75 && now - this.failT > 12000) set(this.div - 1, this.fine2);
+      else if (this.fine2 < hi - 0.01 && (this.fine2 * 1.12 < this.failAt * 0.98 || now - this.failT > 15000)) set(this.div, this.fine2 * 1.12);
     }
-    void period;
   }
 
   private stats(): void {

@@ -1,0 +1,10 @@
+node_modules
+dist
+server/node_modules
+
+# scratch of the native build and of test runs
+native/*.o
+native/*.wasm
+.qa
+*.log
+.DS_Store

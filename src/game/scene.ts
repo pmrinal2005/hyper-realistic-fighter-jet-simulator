@@ -7,8 +7,9 @@ import { P, type Env } from "./env";
 import { F, fireRamp, LS, MAXL, MAXP, MAXR, MAXS, PS, PT, RS, SS, TL } from "./fx";
 import { BURNERS, JETS } from "./hangar";
 import { clamp, mulberry, qrot, smooth, wrapD } from "./math";
+import type { Pen } from "./ink";
 import type { Painter, Sprite } from "./painter";
-import type { Viewer } from "./viewer";
+import { MINI, type Pix, type Viewer } from "./viewer";
 import { Proj } from "./proj";
 import { BS, DS, FS, KIND, MF, MJ, MS, NB, ND, NF, NM, ST, type Sim } from "./sim";
 
@@ -24,6 +25,7 @@ export interface SceneIn {
   /** Display size of the 3-D viewport in device pixels. */
   VW: number; VH: number;
   world: Cv; grid: boolean; cockpit: number; budget: number; /** Panels of the page the aircraft must not be drawn over: left, top, right, bottom. */ holes: number[][]; bolt: Bolt | null; time: number; dt: number; dpr: number;
+  /** Greyout at the edges of the view, 0..1. */ dim: number;
 }
 
 export class Scene {
@@ -50,30 +52,31 @@ export class Scene {
   private drops = new Float32Array(300 * 3);
   private beads = new Float32Array(44 * 4);
   private op = "";
-  /** Set while effects go into the software renderer's picture instead of onto the canvas. */
-  private ink: Viewer | null = null; private split = false;
+  /** Set while drawing goes into the software renderer's picture instead of onto the canvas; and while it is still the part behind the player's aircraft. */
+  private ink: Viewer | null = null; private split = false; private behind = false;
   /** What has to wait for the canvas: kind, index, and how much of it the smoke in front lets through. */
   private late: { k: number; r: number; T: number; x: number; y: number }[] = [];
 
-  constructor(private c: CanvasRenderingContext2D) {
+  /** `c` draws lines and shapes on either path; `cv` is the canvas, where there is one to draw images on. */
+  constructor(private c: Pen, private cv: CanvasRenderingContext2D | null) {
     const r = mulberry(5), o = [0, 0, 0, 0];
     for (let i = 0; i < this.drops.length; i++) this.drops[i] = r();
     for (let i = 0; i < 44; i++) { this.beads[i * 4] = r(); this.beads[i * 4 + 1] = r(); this.beads[i * 4 + 2] = r() ** 2; this.beads[i * 4 + 3] = r(); }
     for (let i = 0; i < 12; i++) { fireRamp((i + 0.5) / 12, o); const h = 1 - (i + 0.5) / 12; o[1] = o[1] * (0.42 + 0.58 * h * h) + 0.01; this.ramp.push([q8(o[0]), q8(o[1]), q8(o[2])]); }
   }
 
-  private mode(op: GlobalCompositeOperation): void { if (this.op !== op) { this.op = op; if (!this.ink) this.c.globalCompositeOperation = op; } }
+  private mode(op: GlobalCompositeOperation): void { if (this.op !== op) { this.op = op; this.c.globalCompositeOperation = op; } }
   /** One textured sprite under a canvas matrix, wherever effects currently go. */
   private stamp(img: Cv | Tint, col: ArrayLike<number> | null, a: number, b: number, c: number, d: number, e: number, f: number, alpha: number): void {
     const base = img instanceof Tint ? img.base : img;
     if (this.ink) { this.ink.sprite(base, a, b, c, d, e, f, col ? col[0] : 255, col ? col[1] : 255, col ? col[2] : 255, alpha, this.op === "lighter"); return; }
-    this.c.setTransform(a, b, c, d, e, f); this.c.globalAlpha = alpha > 1 ? 1 : alpha; this.c.drawImage(img instanceof Tint ? img.get(col![0], col![1], col![2]) : img, 0, 0);
+    const cv = this.cv!; cv.setTransform(a, b, c, d, e, f); cv.globalAlpha = alpha > 1 ? 1 : alpha; cv.drawImage(img instanceof Tint ? img.get(col![0], col![1], col![2]) : img, 0, 0);
   }
   /** One cell of a smoke or fire sheet, centred on x, y. */
   private billow(img: Tint, col: ArrayLike<number>, k: number, x: number, y: number, r: number, alpha: number, flip: boolean): void {
     const sx = (k & 3) * PUFF, sy = (k >> 2) * PUFF, s = (r * 2) / PUFF;
     if (this.ink) { this.ink.sprite(img.base, flip ? -s : s, 0, 0, s, flip ? x + r : x - r, y - r, col[0], col[1], col[2], alpha, this.op === "lighter", PUFF, sx, sy); return; }
-    const c = this.c; c.globalAlpha = alpha > 1 ? 1 : alpha; c.setTransform(flip ? -1 : 1, 0, 0, 1, flip ? x * 2 : 0, 0); c.drawImage(img.get(col[0], col[1], col[2]), sx, sy, PUFF, PUFF, x - r, y - r, r * 2, r * 2);
+    const c = this.cv!; c.globalAlpha = alpha > 1 ? 1 : alpha; c.setTransform(flip ? -1 : 1, 0, 0, 1, flip ? x * 2 : 0, 0); c.drawImage(img.get(col[0], col[1], col[2]), sx, sy, PUFF, PUFF, x - r, y - r, r * 2, r * 2);
   }
 
   /** 0..1 visibility of a sprite against terrain and cloud. */
@@ -124,7 +127,7 @@ export class Scene {
   private tc = [255, 255, 255];
 
   /** Hands every texture to the software renderer up front. */
-  preload(v: Viewer): void { const a = this.art; for (const t of [a.smoke, a.fire, a.glow, a.ribbon, a.glint, a.shell, a.foam, a.disc, a.crater, a.ember, a.trench, a.sheet, a.wake]) v.load(t); for (let i = 0; i < BURNERS.length; i++) v.load(a.flame(i)); for (let j = 0; j < JETS.length; j++) { v.load(a.shadow(j, false)); v.load(a.shadow(j, true)); } }
+  preload(v: Viewer): void { const a = this.art; for (const t of [a.smoke, a.fire, a.glow, a.ribbon, a.glint, a.shell, a.foam, a.disc, a.crater, a.ember, a.trench, a.sheet, a.wake, a.bead]) v.load(t); for (let i = 0; i < BURNERS.length; i++) v.load(a.flame(i)); for (let j = 0; j < JETS.length; j++) { v.load(a.shadow(j, false)); v.load(a.shadow(j, true)); } }
   /** Projection, light and haze of this frame. */
   private ready(S: SceneIn): void {
     const { p, env } = S; this.S = S; this.op = ""; this.area = 0; this.proj.set(p, S.VW, S.VH);
@@ -141,7 +144,7 @@ export class Scene {
    * picture, far to near. Other aircraft and wreckage follow on the canvas, dimmed by the smoke in front of them.
    */
   under(S: SceneIn, to: Viewer): void {
-    this.ready(S); this.ink = to; this.split = true; this.late.length = 0; this.mode("source-over"); this.decals(); this.sort(); this.cull(to.scale); let own = false;
+    this.ready(S); this.ink = to; this.split = this.behind = true; this.late.length = 0; this.mode("source-over"); this.decals(); this.sort(); this.cull(to.scale); let own = false;
     for (let b = BK - 1; b >= 0; b--) for (let i = this.head[b]; i >= 0; i = this.next[i]) {
       const k = this.kind[i], r = this.ref[i]; if (k === K.NONE) continue; if (k === K.JET && S.painter.list[r].tag === 0) own = true;
       if (own) this.late.push({ k, r, T: 1, x: 0, y: -1e6 });
@@ -150,16 +153,21 @@ export class Scene {
       else if (k === K.PART) this.show(i);
       else this.item(k, r);
     }
-    this.ink = null;
+    this.ink = null; this.behind = false;
   }
 
-  draw(S: SceneIn): void {
-    const c = this.c; if (!this.split) this.ready(S); this.op = "";
+  /** Aircraft, whatever is in front of them, and line work. `to`: the finished picture, at full resolution, instead of the canvas. */
+  draw(S: SceneIn, to: Viewer | null = null): void {
+    if (to) {
+      if (!this.split) return; this.split = false; this.ink = to; this.op = ""; this.mode("source-over"); if (S.bolt) this.bolt(S.bolt);
+      for (const l of this.late) if (l.k === K.JET) this.jet(S.painter.list[l.r], l.T); else this.item(l.k, l.r);
+      this.streaks(); this.precipitation(); this.ink = null; this.mode("source-over"); this.c.globalAlpha = 1; return;
+    }
+    const c = this.cv!; this.ready(S); this.op = "";
     c.save();
     c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(0, 0, S.VW, S.VH); for (const h of S.holes) c.rect(h[0], h[1], h[2] - h[0], h[3] - h[1]); c.clip("evenodd");
     c.imageSmoothingEnabled = true; this.mode("source-over");
-    if (this.split) { this.split = false; if (S.bolt) this.bolt(S.bolt); for (const l of this.late) if (l.k === K.JET) this.jet(S.painter.list[l.r], l.T); else this.item(l.k, l.r); }
-    else {
+    {
       this.decals(); if (S.bolt) this.bolt(S.bolt); this.sort();
       for (let b = BK - 1; b >= 0; b--) for (let i = this.head[b]; i >= 0; i = this.next[i]) this.item(this.kind[i], this.ref[i]);
     }
@@ -219,8 +227,8 @@ export class Scene {
     q.hd = Math.hypot(b[6] * q.z + b[0] * X + b[3] * Y, b[8] * q.z + b[2] * X + b[5] * Y);
     const a = (s.tag === 0 || q.z < 60 ? 1 : this.occ(14)) * T;
     if (a < 0.02) return;
-    this.mode("source-over"); this.c.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]); this.c.globalAlpha = a;
-    this.c.drawImage(s.art, 0, 0);
+    this.mode("source-over"); if (this.ink) { this.ink.picture(s.art as Pix, m, a, this.S.dim > 0.02 ? 1 - Math.min(1, this.S.dim) * smooth(0.34, 1.16, Math.hypot((x / VW) * 2 - 1, (y / VH) * 2 - 1)) : 1); return; }
+    const c = this.cv!; c.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]); c.globalAlpha = a; c.drawImage(s.art as CanvasImageSource, 0, 0);
   }
 
   /** Screen place, size, opacity, look and tint of particle `i`, written to record `n`. False when there is nothing to draw. */
@@ -252,7 +260,7 @@ export class Scene {
     const w = this.rec, e = n * RC, x = w[e], y = w[e + 1], r = w[e + 2], a = w[e + 3], how = w[e + 4], col = this.pc; for (let k = 0; k < 3; k++) col[k] = w[e + 5 + k];
     if (how === 0) { this.mode("lighter"); this.spot(this.glow, x, y, r * 1.5, a, col[0], col[1], col[2]); return; }
     this.mode(how === 1 ? "lighter" : "source-over"); this.billow(how === 3 ? this.smoke : this.fire, col, w[e + 8] & 7, x, y, r, a, w[e + 8] > 7);
-    if (this.ink) for (const l of this.late) { const u = (l.x - x) / r, v = (l.y - y) / r, c = 1 - u * u - v * v; if (c > 0) l.T *= 1 - Math.min(0.85, a * c); }
+    if (this.behind) for (const l of this.late) { const u = (l.x - x) / r, v = (l.y - y) / r, c = 1 - u * u - v * v; if (c > 0) l.T *= 1 - Math.min(0.85, a * c); }
   }
   private particle(i: number): void {
     if (!this.gauge(i, 0)) return; const r = this.rec[2];
@@ -541,16 +549,17 @@ export class Scene {
   }
   /** Beads refract a small inverted copy of the view and stream back with airspeed. */
   private canopy(k: number): void {
-    const S = this.S, c = this.c, b = this.beads, { VW, VH, world, sim, dt } = S, sp = 0.05 + sim.ias[0] * 0.0011, n = (44 * Math.min(1, k * 1.2)) | 0, sc = world.width / VW;
-    this.mode("source-over"); c.setTransform(1, 0, 0, 1, 0, 0);
+    const S = this.S, c = this.cv, ink = this.ink, b = this.beads, { VW, VH, world, sim, dt } = S, sp = 0.05 + sim.ias[0] * 0.0011, n = (44 * Math.min(1, k * 1.2)) | 0, ww = ink ? MINI.w : world.width, wh = ink ? MINI.h : world.height, sc = ww / VW;
+    this.mode("source-over"); c?.setTransform(1, 0, 0, 1, 0, 0);
     for (let i = 0; i < n; i++) {
       const o = i * 4, r = (2.6 + b[o + 2] * 7.5) * S.dpr, run = sp * (0.35 + b[o + 2]) * dt;
       b[o] += (b[o] - 0.5) * run * 1.5; b[o + 1] -= run * (0.55 + b[o + 1] * 0.5); b[o + 3] += dt;
       if (b[o + 1] < -0.03 || b[o] < -0.03 || b[o] > 1.03) { b[o] = Math.random(); b[o + 1] = 0.35 + Math.random() * 0.65; b[o + 2] = Math.random() ** 2; b[o + 3] = 0; }
       const x = b[o] * VW, y = b[o + 1] * VH, st = 1 + sp * 1.4, a = Math.min(1, b[o + 3] * 4) * Math.min(1, k * 1.4);
-      c.globalAlpha = a;
-      if (r > 4.5 * S.dpr) {
-        const w = r * 5 * sc, h = r * 5 * sc, X = clamp(x * sc - w / 2, 0, world.width - w), Y = clamp(y * sc - h / 2, 0, world.height - h);
+      const w = r * 5 * sc, h = r * 5 * sc, X = clamp(x * sc - w / 2, 0, ww - w), Y = clamp(y * sc - h / 2, 0, wh - h), big = r > 4.5 * S.dpr;
+      if (ink) { if (big) ink.bead(x, y, r * 0.88, r * st * 0.9, X, Y, w, h, a); const e = this.art.bead, k2 = (r * 2) / e.width; ink.sprite(e, k2, 0, 0, k2 * st, x - r, y - r * st, 255, 255, 255, a * 0.75, false); continue; }
+      if (!c) continue; c.globalAlpha = a;
+      if (big) {
         c.save(); c.beginPath(); c.ellipse(x, y, r * 0.88, r * st * 0.9, 0, 0, 7); c.clip(); c.translate(x, y); c.scale(-1, -1); c.drawImage(world, X, Y, w, h, -r, -r * st, r * 2, r * 2 * st); c.restore();
       }
       c.globalAlpha = a * 0.75; c.drawImage(this.art.bead, x - r, y - r * st, r * 2, r * 2 * st);
@@ -559,9 +568,9 @@ export class Scene {
 
   /** Full-view edge tint: greyout, redout, cold-soak mist. */
   veil(r: number, g: number, b: number, a: number, VW: number, VH: number): void {
-    if (a < 0.02) return;
-    this.c.globalAlpha = Math.min(1, a); this.c.setTransform(1, 0, 0, 1, 0, 0);
-    this.c.drawImage(this.edge.get(r, g, b), 0, 0, VW, VH); this.c.globalAlpha = 1;
+    if (a < 0.02) return; const c = this.cv!;
+    c.globalAlpha = Math.min(1, a); c.setTransform(1, 0, 0, 1, 0, 0);
+    c.drawImage(this.edge.get(r, g, b), 0, 0, VW, VH); c.globalAlpha = 1;
   }
   private edge = new Tint(this.art.edge);
 

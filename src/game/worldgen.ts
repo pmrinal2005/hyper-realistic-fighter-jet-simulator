@@ -509,6 +509,8 @@ export function fineRows(S: Setup, h: Float32Array, C: Carved, river: Float32Arr
           oc = clamp((e0 + (e1 - e0) * fz) * clamp(1 - cur * 0.075, 0.5, 1.22) * (0.42 + 0.58 * ny) * (1 - (gx * 0.62 + gz * 0.5) * ny * 0.24), 0.08, 1.2); r *= oc; g *= oc; b2 *= oc;
         }
         ao[id] = oc * 212;
+        // real ground is never as pure as a paint pot: the more saturated a colour, the more it is pulled towards its own brightness
+        { const hi = Math.max(r, g, b2), ch = hi > 1e-4 ? (hi - Math.min(r, g, b2)) / hi : 0, l = r * 0.3 + g * 0.58 + b2 * 0.12, k = y > 0 ? 0.94 - 0.3 * ch * ch : 0.96; r = l + (r - l) * k; g = l + (g - l) * k; b2 = l + (b2 - l) * k; }
         // 216 and up is reserved for mirrors: nothing else may drift into it
         albedo[id] = enc(r) | (enc(g) << 8) | (enc(b2) << 16) | (clamp(still ? Math.max(217, mt * 255) : Math.min(212, mt * 255), 0, 255) << 24);
         height[id] = clamp(Math.round((y + H_OFF) / H_SCALE), 0, 65535); if (y > hMax) hMax = y;
